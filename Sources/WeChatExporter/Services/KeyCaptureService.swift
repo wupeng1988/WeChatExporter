@@ -45,6 +45,33 @@ enum KeyCaptureService {
     """
 
     static func capture(dbRoot: URL, log: @escaping (String) -> Void) async throws -> Data {
+        let override = ProcessInfo.processInfo.environment["WX_KEY_CAPTURE_BACKEND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if override == "tempcopy" || override == "temp-copy" || override == "frida" {
+            log("使用临时副本抓取密钥（环境变量指定）")
+            return try await TempCopyKeyCaptureService.capture(dbRoot: dbRoot, log: log)
+        }
+        if override == "lldb" {
+            log("使用 LLDB 抓取密钥（环境变量指定）")
+            return try await captureViaLLDB(dbRoot: dbRoot, log: log)
+        }
+
+        if SIPStatus.isEnabled() {
+            log("检测到 SIP 已开启，默认使用临时微信副本抓取密钥（无需关闭 SIP）")
+            return try await TempCopyKeyCaptureService.capture(dbRoot: dbRoot, log: log)
+        }
+
+        log("检测到 SIP 已关闭，使用 LLDB 抓取密钥")
+        do {
+            return try await captureViaLLDB(dbRoot: dbRoot, log: log)
+        } catch {
+            log("LLDB 捕获失败：\(error.localizedDescription)，回退到临时微信副本抓取…")
+            return try await TempCopyKeyCaptureService.capture(dbRoot: dbRoot, log: log)
+        }
+    }
+
+    static func captureViaLLDB(dbRoot: URL, log: @escaping (String) -> Void) async throws -> Data {
         let messageDB = dbRoot.appendingPathComponent("message/message_0.db")
         let dbSalt = try CryptoService.readSalt(from: messageDB)
 
@@ -82,7 +109,11 @@ enum KeyCaptureService {
             }
             guard let chunk = String(data: available, encoding: .utf8) else { continue }
             for line in chunk.components(separatedBy: .newlines) {
-                log(line)
+                if line.contains("Password:") {
+                    log("  Password: <redacted>")
+                } else {
+                    log(line)
+                }
                 if line.contains("rounds=") {
                     if let range = line.range(of: "rounds=") {
                         let tail = line[range.upperBound...]

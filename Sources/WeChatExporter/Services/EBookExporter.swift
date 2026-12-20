@@ -178,9 +178,9 @@ enum EBookExporter {
         func beginPage() {
             ctx.beginPDFPage(nil)
             ctx.textMatrix = CGAffineTransform.identity
-            // 翻转为「左上原点」坐标系（CoreText 习惯：y 向下增长）
-            ctx.translateBy(x: 0, y: pdfPageH)
-            ctx.scaleBy(x: 1, y: -1)
+            // PDF 坐标原点在左下、y 向上。保持标准坐标系，
+            // 逻辑 y 仍按「距页面顶部距离」递增，绘制文本时换算为 pdfPageH - y，
+            // 避免翻转 CTM 导致 CoreText 字形上下/左右颠倒。
             y = pdfMargin
             pageOpen = true
             drawWatermark()
@@ -238,7 +238,7 @@ enum EBookExporter {
                     endPage()
                     beginPage()
                 }
-                ctx.textPosition = CGPoint(x: pdfMargin, y: y)
+                ctx.textPosition = CGPoint(x: pdfMargin, y: pdfPageH - y)
                 CTLineDraw(line, ctx)
                 y += lineH
             }

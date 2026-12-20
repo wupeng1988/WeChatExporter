@@ -75,6 +75,20 @@ else
   echo "警告：vendor/tools/silk/silk2wav 不存在，语音 SILK 转文字功能不可用"
 fi
 
+echo "打包密钥抓取动态库 (wxkeycap.dylib)…"
+KEYCAP_SRC="$ROOT/Sources/WXKeyCaptureDylib/keycap.c"
+if [[ -f "$KEYCAP_SRC" ]]; then
+  KEYCAP_OUT="$APP_DIR/Contents/Resources/wxkeycap.dylib"
+  if clang -arch arm64 -arch x86_64 -dynamiclib -O2 -o "$KEYCAP_OUT" "$KEYCAP_SRC" 2>/dev/null; then
+    codesign --force --sign - "$KEYCAP_OUT" 2>/dev/null || true
+  else
+    echo "警告：wxkeycap.dylib 双架构编译失败，尝试当前架构…"
+    clang -dynamiclib -O2 -o "$KEYCAP_OUT" "$KEYCAP_SRC" && codesign --force --sign - "$KEYCAP_OUT" 2>/dev/null || true
+  fi
+else
+  echo "警告：缺少 $KEYCAP_SRC，临时副本抓密钥功能不可用"
+fi
+
 bash "$ROOT/scripts/prepare_icon.sh"
 if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$APP_DIR/Contents/Resources/AppIcon.icns"

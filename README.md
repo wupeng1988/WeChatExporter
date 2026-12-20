@@ -41,7 +41,7 @@
 - **导出水印**（双平台，默认开）：导出产物平铺视觉水印，水印文字可自定义（默认「林琝淏科技集团有限公司」，设置面板可改）；HTML 产物斜纹水印 + 页脚版权行，EPUB 版权页脚，PDF 每页对角水印，Windows 打印版深色平铺水印；关闭开关即无水印版本，全程离线、零第三方依赖
 - **加密导出**（双平台，默认关）：设置中填写导出密码后，导出目录整体打包加密为单个 `.wxenc` 文件（PBKDF2-SHA256 100k 轮派生密钥 + AES-256-GCM 认证加密），明文目录随即删除；日后在任一端（macOS/Windows 互通）凭密码解密还原完整目录，全程离线、零第三方依赖
 - 自动检测微信数据目录
-- 通过 LLDB / 内存扫描捕获密钥并解密（微信 4.x SQLCipher）
+- 通过 LLDB / 内存扫描捕获密钥并解密（微信 4.x SQLCipher）；macOS 开启 SIP 时自动改用临时微信副本抓取密钥（无需关闭 SIP，不修改官方微信）
 - 导出 TXT / CSV / JSON
 
 ## 系统要求
@@ -53,7 +53,7 @@
 | 系统 | macOS 13 (Ventura) 或更高 |
 | 芯片 | Apple Silicon (arm64) + Intel (x86_64) universal，双芯片原生运行 |
 | 微信 | Mac 版 4.x（已登录并同步过聊天记录） |
-| 密钥捕获 | 需关闭 SIP（System Integrity Protection） |
+| 密钥捕获 | macOS：SIP 关闭时走 LLDB/wx-cli；SIP 开启时自动创建临时微信副本抓取密钥（无需关闭 SIP，需要扫码/确认登录） |
 
 ### Windows
 
@@ -164,12 +164,12 @@ docs/screenshots/           # README 截图
 
 **提示 SQL 或数据库错误**
 
-点击「准备数据」重新解密。若仍失败，请确认微信已登录且 SIP 已关闭（macOS）。
+点击「准备数据」重新解密。若仍失败，请确认微信已登录（macOS 开启 SIP 时需在弹出的临时微信副本中完成扫码/确认登录）。
 
 **密钥捕获失败**
 
 1. 确认微信处于登录状态
-2. macOS：确认 SIP 已关闭 `csrutil status`；Windows：以管理员身份运行
+2. macOS：SIP 关闭时确认 `csrutil status` 为 disabled；SIP 开启时按日志提示在临时微信副本中完成扫码/确认登录；Windows：以管理员身份运行
 3. 重新点击「准备数据」
 
 **应用打不开（macOS）**

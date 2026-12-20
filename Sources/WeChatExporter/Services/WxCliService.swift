@@ -162,6 +162,7 @@ final class WxCliService {
     ) async throws {
         let tracker = LoadProgressTracker()
         tracker.reset()
+        let sipEnabled = SIPStatus.isEnabled()
         progress(tracker.estimated(message: "正在检查运行环境…"))
         log("检查运行环境…")
         var doctor = await doctorReport()
@@ -170,9 +171,8 @@ final class WxCliService {
         }
 
         // doctor 失败时，尝试自动修复 DevToolsSecurity（前提：SIP 已关闭）
-        if !doctor.ok {
+        if !doctor.ok && !sipEnabled {
             if await Self.tryAutoFixDevToolsSecurity(doctor.output, log: log) {
-                // 修复后重新检查
                 progress(tracker.estimated(message: "正在重新检查运行环境…"))
                 log("正在重新检查运行环境…")
                 doctor = await doctorReport()
@@ -182,84 +182,110 @@ final class WxCliService {
             }
         }
 
-        guard doctor.ok else {
-            let detail = Self.summarizeDoctorFailure(doctor.output)
-            throw AppError.decryptFailed(
-                "wx-cli 环境检查未通过。\(detail)请确认：1) SIP 已关闭（csrutil status）；2) 已执行 sudo DevToolsSecurity -enable；3) 当前用户在 _developer 组；4) 微信已登录。完整日志见上方输出。"
-            )
+        if !doctor.ok {
+            if sipEnabled {
+                log("SIP 已开启：跳过 wx-cli LLDB 前置检查，使用临时微信副本抓取密钥（无需关闭 SIP）。")
+            } else {
+                let detail = Self.summarizeDoctorFailure(doctor.output)
+                throw AppError.decryptFailed(
+                    "wx-cli 环境检查未通过。\(detail)请确认：1) SIP 已关闭（csrutil status）；2) 已执行 sudo DevToolsSecurity -enable；3) 当前用户在 _developer 组；4) 微信已登录。完整日志见上方输出。"
+                )
+            }
         }
 
         progress(tracker.estimated(message: "正在读取账号状态…"))
         let status = try await run(["status"], timeout: 30, log: log)
-        let needsKey = !status.contains("key ✅")
+        let targetAccountID = (try? AppPaths.detect())?.accountID
+        let accountLine = targetAccountID.flatMap { id in
+            status.components(separatedBy: .newlines).first { $0.contains(id) }
+        }
+        let needsKey: Bool
+        if let accountLine {
+            needsKey = !accountLine.contains("key ✅")
+        } else {
+            needsKey = !status.contains("key ✅")
+        }
+
         if needsKey {
-            // 先尝试内存扫描（无需重启微信，更快速）
-            progress(tracker.estimated(message: "正在扫描微信进程内存获取密钥…"))
-            log("正在尝试内存扫描获取密钥（无需重启微信）…")
-            do {
-                _ = try await run(["key", "scan"], timeout: 60, log: log)
-                log("内存扫描成功")
-            } catch {
-                log("内存扫描未成功，回退到 LLDB 捕获（会重启微信）…")
-                progress(tracker.estimated(message: "正在捕获解密密钥（会重启微信）…"))
-                log("正在捕获解密密钥（会重启微信，约 1-2 分钟）…")
+            if sipEnabled {
+                progress(tracker.estimated(message: "正在通过临时微信副本抓取密钥…"))
+                try await captureKeyWithTempCopy(log: log, progress: progress, tracker: tracker)
+            } else {
                 do {
-                    _ = try await run(["key", "extract", "--timeout", "120"], timeout: nil, log: log, onActivity: { line in
-                        if line.contains("Password") || line.contains("PBKDF2") {
-                            progress(tracker.estimated(message: "等待微信登录并捕获密钥…"))
-                        }
-                    })
+                // 先尝试内存扫描（无需重启微信，更快速）
+                progress(tracker.estimated(message: "正在扫描微信进程内存获取密钥…"))
+                log("正在尝试内存扫描获取密钥（无需重启微信）…")
+                do {
+                    _ = try await run(["key", "scan"], timeout: 60, log: log)
+                    log("内存扫描成功")
                 } catch {
-                    let message = error.localizedDescription
-                    // #43: 针对「抓不到 PBKDF2」的几类具体失败给出可操作诊断，
-                    // 而不是笼统地把原始错误抛回（用户看到 task_for_pid / kern_return=5
-                    // 时根本不知道是该关 SIP 还是加 _developer 组）。
-                    if message.localizedCaseInsensitiveContains("task_for_pid")
-                        || message.localizedCaseInsensitiveContains("kern_return") {
-                        log("LLDB 无法附加到微信进程（task_for_pid 失败）。这通常由以下原因之一导致：")
-                        log("  ① SIP 未关闭（Recovery 模式 csrutil disable 后重启）；")
-                        log("  ② DevToolsSecurity 未启用（sudo DevToolsSecurity -enable）；")
-                        log("  ③ 当前用户未加入 _developer 组（dseditgroup -o edit -t user -a $USER _developer）；")
-                        log("  ④ 正在以普通权限运行本程序（请右键 → 以管理员身份运行，或 sudo 启动）。")
-                        throw AppError.decryptFailed(
-                            "LLDB 无法附加到微信进程（task_for_pid 失败）。请依次确认：\n"
-                            + "1) SIP 已关闭：恢复模式执行 `csrutil disable` 后重启；\n"
-                            + "2) 已执行 `sudo DevToolsSecurity -enable`；\n"
-                            + "3) 当前用户在 _developer 组：`sudo dseditgroup -o edit -t user -a $(whoami) _developer`；\n"
-                            + "4) 本程序以管理员权限运行。\n"
-                            + "完成 1-4 后重新点「准备数据」。原始错误：\(message)"
-                        )
+                    log("内存扫描未成功，回退到 LLDB 捕获（会重启微信）…")
+                    progress(tracker.estimated(message: "正在捕获解密密钥（会重启微信）…"))
+                    log("正在捕获解密密钥（会重启微信，约 1-2 分钟）…")
+                    do {
+                        _ = try await run(["key", "extract", "--timeout", "120"], timeout: nil, log: log, onActivity: { line in
+                            if line.contains("Password") || line.contains("PBKDF2") {
+                                progress(tracker.estimated(message: "等待微信登录并捕获密钥…"))
+                            }
+                        })
+                    } catch {
+                        let message = error.localizedDescription
+                        // #43: 针对「抓不到 PBKDF2」的几类具体失败给出可操作诊断，
+                        // 而不是笼统地把原始错误抛回（用户看到 task_for_pid / kern_return=5
+                        // 时根本不知道是该关 SIP 还是加 _developer 组）。
+                        if message.localizedCaseInsensitiveContains("task_for_pid")
+                            || message.localizedCaseInsensitiveContains("kern_return") {
+                            log("LLDB 无法附加到微信进程（task_for_pid 失败）。这通常由以下原因之一导致：")
+                            log("  ① SIP 未关闭（Recovery 模式 csrutil disable 后重启）；")
+                            log("  ② DevToolsSecurity 未启用（sudo DevToolsSecurity -enable）；")
+                            log("  ③ 当前用户未加入 _developer 组（dseditgroup -o edit -t user -a $USER _developer）；")
+                            log("  ④ 正在以普通权限运行本程序（请右键 → 以管理员身份运行，或 sudo 启动）。")
+                            throw AppError.decryptFailed(
+                                "LLDB 无法附加到微信进程（task_for_pid 失败）。请依次确认：\n"
+                                + "1) SIP 已关闭：恢复模式执行 `csrutil disable` 后重启；\n"
+                                + "2) 已执行 `sudo DevToolsSecurity -enable`；\n"
+                                + "3) 当前用户在 _developer 组：`sudo dseditgroup -o edit -t user -a $(whoami) _developer`；\n"
+                                + "4) 本程序以管理员权限运行。\n"
+                                + "完成 1-4 后重新点「准备数据」。原始错误：\(message)"
+                            )
+                        }
+                        if message.localizedCaseInsensitiveContains("LLDB capture timed out")
+                            || message.localizedCaseInsensitiveContains("did you log in") {
+                            log("LLDB 捕获超时：等待微信登录并触发 PBKDF2 调用超时。请确认：")
+                            log("  ① 微信在弹窗后确实完成了扫码/账号登录（登录成功后才会派生数据库密钥）；")
+                            log("  ② 登录动作要快，在微信弹出后 2 分钟内完成；")
+                            log("  ③ 微信版本过新（>4.1.15）时密钥派生流程可能已变化，LLDB 断点不再命中。")
+                            throw AppError.decryptFailed(
+                                "LLDB 捕获密钥超时（未能抓到 PBKDF2 调用）。请确认：\n"
+                                + "1) 微信弹出登录框后已实际完成登录（扫码或账号密码），登录后才会派生数据库密钥；\n"
+                                + "2) 微信保持前台且已同步到本地聊天记录；\n"
+                                + "3) 若微信版本较新（4.1.15+），密钥派生符号可能已变化导致断点不命中，"
+                                + "可尝试先彻底退出微信（含后台进程）再重试，或等 WeChatExporter 适配该版本。\n"
+                                + "原始错误：\(message)"
+                            )
+                        }
+                        if message.localizedCaseInsensitiveContains("no key for account")
+                            || message.localizedCaseInsensitiveContains("NoPbkdfCalls") {
+                            throw AppError.decryptFailed(
+                                "未能捕获到该账号的数据库密钥（no key for account）。请确认微信已登录并保持运行，"
+                                + "且该账号在 Mac 上有本地聊天记录（云端未同步到本地的账号无法提取本地密钥）。"
+                                + "可先彻底退出微信再重试。原始错误：\(message)"
+                            )
+                        }
+                        if message.localizedCaseInsensitiveContains("not supported for key extraction")
+                            || message.localizedCaseInsensitiveContains("UnsupportedVersion") {
+                            throw AppError.decryptFailed(
+                                "当前微信版本不受内置 wx-cli 支持（需 4.1.7 及以上）。请确认微信为较新版本，或升级 WeChatExporter 到最新版后重试。原始错误：\(message)"
+                            )
+                        }
+                        throw error
                     }
-                    if message.localizedCaseInsensitiveContains("LLDB capture timed out")
-                        || message.localizedCaseInsensitiveContains("did you log in") {
-                        log("LLDB 捕获超时：等待微信登录并触发 PBKDF2 调用超时。请确认：")
-                        log("  ① 微信在弹窗后确实完成了扫码/账号登录（登录成功后才会派生数据库密钥）；")
-                        log("  ② 登录动作要快，在微信弹出后 2 分钟内完成；")
-                        log("  ③ 微信版本过新（>4.1.15）时密钥派生流程可能已变化，LLDB 断点不再命中。")
-                        throw AppError.decryptFailed(
-                            "LLDB 捕获密钥超时（未能抓到 PBKDF2 调用）。请确认：\n"
-                            + "1) 微信弹出登录框后已实际完成登录（扫码或账号密码），登录后才会派生数据库密钥；\n"
-                            + "2) 微信保持前台且已同步到本地聊天记录；\n"
-                            + "3) 若微信版本较新（4.1.15+），密钥派生符号可能已变化导致断点不命中，"
-                            + "可尝试先彻底退出微信（含后台进程）再重试，或等 WeChatExporter 适配该版本。\n"
-                            + "原始错误：\(message)"
-                        )
-                    }
-                    if message.localizedCaseInsensitiveContains("no key for account")
-                        || message.localizedCaseInsensitiveContains("NoPbkdfCalls") {
-                        throw AppError.decryptFailed(
-                            "未能捕获到该账号的数据库密钥（no key for account）。请确认微信已登录并保持运行，"
-                            + "且该账号在 Mac 上有本地聊天记录（云端未同步到本地的账号无法提取本地密钥）。"
-                            + "可先彻底退出微信再重试。原始错误：\(message)"
-                        )
-                    }
-                    if message.localizedCaseInsensitiveContains("not supported for key extraction")
-                        || message.localizedCaseInsensitiveContains("UnsupportedVersion") {
-                        throw AppError.decryptFailed(
-                            "当前微信版本不受内置 wx-cli 支持（需 4.1.7 及以上）。请确认微信为较新版本，或升级 WeChatExporter 到最新版后重试。原始错误：\(message)"
-                        )
-                    }
-                    throw error
+                }
+                } catch {
+                    log("wx-cli 密钥提取失败：\(error.localizedDescription)")
+                    log("回退到临时微信副本抓取密钥（无需关闭 SIP）…")
+                    progress(tracker.estimated(message: "正在通过临时微信副本抓取密钥…"))
+                    try await captureKeyWithTempCopy(log: log, progress: progress, tracker: tracker)
                 }
             }
         } else {
@@ -284,6 +310,32 @@ final class WxCliService {
         })
         progress(tracker.complete(message: "数据库解密完成"))
         log("数据库解密完成")
+    }
+
+    private func captureKeyWithTempCopy(
+        log: @escaping (String) -> Void,
+        progress: @escaping @Sendable (LoadProgressUpdate) -> Void,
+        tracker: LoadProgressTracker
+    ) async throws {
+        let paths: AppPaths
+        do {
+            paths = try AppPaths.detect()
+        } catch {
+            throw AppError.decryptFailed("无法定位微信账号数据目录：\(error.localizedDescription)")
+        }
+        log("账号：\(paths.accountID)")
+        log("正在用临时微信副本抓取密钥（不修改官方微信，无需关闭 SIP）…")
+        progress(tracker.estimated(message: "正在通过临时微信副本抓取密钥…"))
+        let rawKey = try await TempCopyKeyCaptureService.capture(dbRoot: paths.dbRoot, log: log)
+        try? DatabaseService.saveRawKey(rawKey, to: paths.rawKeyFile)
+        let hexKey = rawKey.map { String(format: "%02x", $0) }.joined()
+        log("正在把捕获到的密钥写入 wx-cli（账号：\(paths.accountID)）…")
+        do {
+            _ = try await run(["key", "set", paths.accountID, hexKey], timeout: 60, log: nil, logStdout: false)
+        } catch {
+            throw AppError.decryptFailed("写入 wx-cli 密钥失败：\(error.localizedDescription)")
+        }
+        log("已写入 wx-cli 密钥")
     }
 
     func loadSessions(

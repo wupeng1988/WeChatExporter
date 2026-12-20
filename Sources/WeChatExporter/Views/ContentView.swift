@@ -138,6 +138,10 @@ struct ContentView: View {
             headerCard
                 .padding(16)
 
+            sidebarActionBar
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
             List(selection: $model.selectedIDs) {
                 Section {
                     ForEach(model.filteredContacts) { contact in
@@ -164,7 +168,6 @@ struct ContentView: View {
             .scrollContentBackground(.hidden)
         }
         .searchable(text: $model.searchText, prompt: "搜索联系人、群聊、备注")
-        .toolbar { toolbarContent }
         .navigationTitle("微信聊天记录导出")
     }
 
@@ -256,51 +259,70 @@ struct ContentView: View {
         .padding(.top, 4)
     }
 
-    // MARK: - Toolbar
+    // MARK: - Sidebar Action Bar
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup {
-            Button {
-                Task { await model.prepareData() }
-            } label: {
-                Label("准备数据", systemImage: "key.fill")
-            }
-            .disabled(model.isBusy)
+    private var sidebarActionBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    Task { await model.prepareData() }
+                } label: {
+                    Label("准备数据", systemImage: "key.fill")
+                        .labelStyle(.titleAndIcon)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .disabled(model.isBusy)
 
-            Button {
-                Task { await model.refreshContacts() }
-            } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
+                Button {
+                    Task { await model.refreshContacts() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isBusy)
             }
-            .disabled(model.isBusy)
 
-            Button {
-                Task { await model.exportSelected() }
-            } label: {
-                Label("导出选中", systemImage: "square.and.arrow.down.fill")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(AppTheme.accent)
-            .disabled(model.isBusy || model.selectedIDs.isEmpty)
+            HStack(spacing: 8) {
+                Button {
+                    Task { await model.exportSelected() }
+                } label: {
+                    Label("导出选中", systemImage: "square.and.arrow.down.fill")
+                        .labelStyle(.titleAndIcon)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .disabled(model.isBusy || model.selectedIDs.isEmpty)
 
-            Button {
-                model.showSearch = true
-            } label: {
-                Label("搜索", systemImage: "text.magnifyingglass")
-            }
-            .disabled(model.isBusy)
+                Button {
+                    model.showSearch = true
+                } label: {
+                    Label("搜索", systemImage: "text.magnifyingglass")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isBusy)
 
-            Button {
-                model.showSettings = true
-            } label: {
-                Label("设置", systemImage: "gearshape.fill")
+                Button {
+                    model.showSettings = true
+                } label: {
+                    Label("设置", systemImage: "gearshape.fill")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isBusy)
             }
-            .disabled(model.isBusy)
 
             if model.isCheckingUpdate {
-                ProgressView()
-                    .controlSize(.small)
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在检查更新…")
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.subtleText)
+                }
             }
         }
     }

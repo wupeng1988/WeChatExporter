@@ -157,7 +157,7 @@ enum AppError: LocalizedError {
         case .weChatDataNotFound:
             return "未找到微信数据目录，请确认微信已在 Mac 上登录并同步过聊天记录。"
         case .keyCaptureFailed:
-            return "密钥捕获失败。请确认微信已登录，且 SIP 已关闭。"
+            return "密钥捕获失败。请确认微信已登录，并在弹出的临时微信副本中完成扫码/确认。SIP 开启时使用临时副本抓取，无需关闭 SIP。"
         case .decryptFailed(let msg):
             return "数据库解密失败：\(msg)"
         case .exportFailed(let msg):

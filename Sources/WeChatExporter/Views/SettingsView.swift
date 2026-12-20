@@ -911,7 +911,7 @@ private struct AboutTab: View {
                             .font(.headline)
                     }
                     VStack(alignment: .leading, spacing: 5) {
-                        Label("macOS 需关闭 SIP（恢复模式执行 csrutil disable）", systemImage: "checkmark.circle")
+                        Label("SIP 已关闭：LLDB/wx-cli 抓密钥；SIP 已开启：自动改用临时副本抓密钥（无需关闭 SIP）", systemImage: "checkmark.circle")
                             .font(.caption)
                         Label("需启用 DevToolsSecurity（软件可自动检测并启用）", systemImage: "checkmark.circle")
                             .font(.caption)

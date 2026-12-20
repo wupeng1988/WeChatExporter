@@ -101,7 +101,7 @@ final class AppViewModel: ObservableObject {
         }
         if isBusy { return "正在处理，请稍候…" }
         if isDataReady { return "已就绪 · 共 \(contacts.count) 个会话，选择后点击「导出选中」" }
-        return "首次使用：请先点击「准备数据」（需微信已登录，macOS 需关闭 SIP）"
+        return "首次使用：请先点击「准备数据」（需微信已登录；SIP 开启时自动使用临时副本抓取密钥）"
     }
 
     var filteredContacts: [ContactItem] {
