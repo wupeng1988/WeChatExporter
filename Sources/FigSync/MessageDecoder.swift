@@ -140,11 +140,12 @@ public struct MessageDecoder {
         let attrs = video?.attributes ?? [:]
         let md5 = attrs["md5"] ?? ""
         let duration = Int(attrs["playlength"] ?? attrs["length"] ?? "")
+        let fullLength = Int64(attrs["length"] ?? "") ?? 0
         let payload = Self.json([
             "v": 1, "md5": md5, "duration_ms": duration ?? 0, "attrs": attrs,
         ])
         var attachment = Attachment(
-            role: "main", kind: "video", durationMs: duration, status: "pending",
+            role: "main", kind: "video", size: fullLength, durationMs: duration, status: "pending",
             extraJSON: Self.json(["md5": md5, "attrs": attrs])
         )
         if !md5.isEmpty { attachment.sourceRelPath = "video:\(md5)" }

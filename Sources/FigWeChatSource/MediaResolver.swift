@@ -12,6 +12,7 @@ public final class MediaResolver {
     private var fileNameIndexCache: [String: URL]?
     private var allIndexedFiles: [URL] = []
     private var attachDatFilesCache: [String: [URL]] = [:]
+    private var videoFilesCache: [URL]?
     private var hardlinkDB: SQLiteDatabase?
     private var dir2Names: [Int64: String]?
 
@@ -42,7 +43,7 @@ public final class MediaResolver {
                     result.append(attachment)
                 case "video":
                     var extras: [Attachment] = []
-                    try resolveVideo(&attachment, media: media, extras: &extras)
+                    try resolveVideo(&attachment, message: message, media: media, extras: &extras)
                     result.append(attachment)
                     result.append(contentsOf: extras)
                 case "voice":
@@ -71,6 +72,7 @@ public final class MediaResolver {
         fileNameIndexCache = nil
         allIndexedFiles = []
         attachDatFilesCache = [:]
+        videoFilesCache = nil
         dir2Names = nil
         hardlinkDB?.close()
         hardlinkDB = nil
@@ -372,12 +374,12 @@ public final class MediaResolver {
 
     // MARK: - Video
 
-    private func resolveVideo(_ attachment: inout Attachment, media: MediaStore, extras: inout [Attachment]) throws {
-        guard let md5 = extraString(attachment.extraJSON, key: "md5"), !md5.isEmpty else {
-            attachment.status = "missing"
-            return
-        }
-        guard let source = findInFileIndex(fileName: "\(md5).mp4") ?? findInFileIndex(fileName: "\(md5)_raw.mp4") else {
+    private func resolveVideo(_ attachment: inout Attachment, message: SourceMessageRow, media: MediaStore, extras: inout [Attachment]) throws {
+        let md5 = extraString(attachment.extraJSON, key: "md5") ?? ""
+        let existingLength: Int64? = attachment.size > 0 ? attachment.size : nil
+        let expectedLength = existingLength ?? expectedVideoLength(attachment)
+        let source = findVideoFile(md5: md5, expectedLength: expectedLength, createTime: message.createTime)
+        guard let source else {
             attachment.status = "missing"
             return
         }
@@ -386,9 +388,10 @@ public final class MediaResolver {
         attachment.sha256 = stored.sha256
         attachment.storedRelPath = stored.relativePath
         attachment.size = stored.size
-        attachment.mime = "video/mp4"
+        attachment.mime = Self.sniffVideoMime(url: source) ?? "video/mp4"
         attachment.status = "present"
-        if let thumb = findInFileIndex(fileName: "\(md5).jpg") ?? findInFileIndex(fileName: "\(md5)_thumb.jpg") {
+        let stem = source.deletingPathExtension().lastPathComponent
+        if let thumb = findInFileIndex(fileName: "\(stem).jpg") ?? findInFileIndex(fileName: "\(stem)_thumb.jpg") ?? findInFileIndex(fileName: "\(md5).jpg") ?? findInFileIndex(fileName: "\(md5)_thumb.jpg") {
             let thumbStored = try media.storeFile(at: thumb)
             var thumbAttachment = Attachment(
                 role: "thumb", kind: "image", sha256: thumbStored.sha256,
@@ -404,6 +407,61 @@ public final class MediaResolver {
             }
             extras.append(thumbAttachment)
         }
+    }
+
+    private func expectedVideoLength(_ attachment: Attachment) -> Int64? {
+        let (top, attrs) = attachmentAttrs(attachment)
+        if let v = positiveInt(attrs["length"]) { return v }
+        if let v = positiveInt(top["length"]) { return v }
+        if let v = positiveInt(attrs["rawlength"]) { return v }
+        if let v = positiveInt(top["rawlength"]) { return v }
+        if attachment.size > 0 { return attachment.size }
+        return nil
+    }
+
+    private func videoFiles() -> [URL] {
+        if let videoFilesCache { return videoFilesCache }
+        var files: [URL] = []
+        let root = account.msgDirectory.appendingPathComponent("video", isDirectory: true)
+        if let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumerator {
+                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                if url.pathExtension.lowercased() == "mp4" { files.append(url) }
+            }
+        }
+        videoFilesCache = files
+        return files
+    }
+
+    private func findVideoFile(md5: String, expectedLength: Int64?, createTime: Int64) -> URL? {
+        if !md5.isEmpty {
+            if let direct = findInFileIndex(fileName: "\(md5).mp4") ?? findInFileIndex(fileName: "\(md5)_raw.mp4") {
+                return direct
+            }
+        }
+        guard let expectedLength, expectedLength > 0 else { return nil }
+        let all = videoFiles()
+        // 优先匹配普通 .mp4（按 XML length 大小），其次 _raw.mp4
+        let normal = all.filter { !$0.lastPathComponent.lowercased().hasSuffix("_raw.mp4") }
+        let raw = all.filter { $0.lastPathComponent.lowercased().hasSuffix("_raw.mp4") }
+        for pool in [normal, raw] {
+            let matches = pool.filter { fileSize($0) == expectedLength }
+            if !matches.isEmpty {
+                if createTime > 0 {
+                    return matches.min { abs(modificationTime($0) - createTime) < abs(modificationTime($1) - createTime) }
+                }
+                return matches.sorted { modificationTime($0) > modificationTime($1) }.first
+            }
+        }
+        return nil
+    }
+
+    private static func sniffVideoMime(url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: 12)) ?? Data()
+        if data.count >= 8, data[4] == 0x66, data[5] == 0x74, data[6] == 0x79, data[7] == 0x70 { return "video/mp4" }
+        return nil
     }
 
     // MARK: - Voice

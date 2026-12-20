@@ -938,3 +938,33 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     defer { reopened.db.close() }
     #expect(try reopened.attachments(messageID: msgID).first?.status == "present")
 }
+
+@Test func syncResolvesVideoBySizeFallbackAndThumb() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let videoDir = fixture.accountDir.appendingPathComponent("msg/video/2026-01", isDirectory: true)
+    try FileManager.default.createDirectory(at: videoDir, withIntermediateDirectories: true)
+    let videoData = Data(repeating: 0x46, count: 47)
+    try videoData.write(to: videoDir.appendingPathComponent("91c92b0846a686401bb7dc4f9be8f09a.mp4"))
+    let thumbData = Data([0xFF, 0xD8, 0xFF, 0xE0, 9, 9, 9])
+    try thumbData.write(to: videoDir.appendingPathComponent("91c92b0846a686401bb7dc4f9be8f09a.jpg"))
+    let xml = "<videomsg length=\"47\" playlength=\"5\" md5=\"4eca167f535e6a15477fe3fa6f372537\" cdnthumblength=\"7\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: 1000, content: xml)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 2) // 视频 + 缩略图
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let atts = try store.attachments(messageID: msgID)
+    let video = try #require(atts.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(video.storedRelPath))) == videoData)
+    let thumb = try #require(atts.first(where: { $0.role == "thumb" && $0.kind == "image" }))
+    #expect(thumb.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(thumb.storedRelPath))) == thumbData)
+}

@@ -225,3 +225,34 @@ func realReportedConversationsResolveImages() throws {
         }
     }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["FIG_REAL_MEDIA_TEST"] == "1"))
+func realEvaVideoBeforeHandMessageResolves() throws {
+    let accounts = WeChatAccountLocator.locateAccounts().filter {
+        FileManager.default.fileExists(atPath: $0.sourceDBRoot.appendingPathComponent("message/message_0.db").path)
+    }
+    guard let account = accounts.first else { return }
+    let reader = SourceReader(dbRoot: account.sourceDBRoot)
+    guard reader.hasMessageTable(for: "yanjunxiaee") else { return }
+    let rows = try reader.readMessages(for: "yanjunxiaee")
+    let videoTypeBase: Int64 = 43
+    let foundRow = rows.first { item in
+        let base = item.rawType & 0xFFFF_FFFF
+        return item.localID == 94 && base == videoTypeBase
+    }
+    let row = try #require(foundRow)
+    let decoder = MessageDecoder(selfUsername: WeChatAccountLocator.selfUsername(accountID: account.accountID))
+    let decoded = decoder.decode(row)
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("fig-eva-video-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let store = try ArchiveStore(accountID: account.accountID, accountDirectory: tmp)
+    defer { store.db.close() }
+    let resolver = MediaResolver(account: account, sourceRoot: account.sourceDBRoot, mediaStore: store.media, wxCli: WxCliTool())
+    let resolved = resolver.resolve(attachments: decoded.attachments, message: row)
+    let video = try #require(resolved.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    let rel = try #require(video.storedRelPath)
+    #expect(((try? FileManager.default.attributesOfItem(atPath: store.media.url(for: rel).path)[.size]) as? NSNumber)?.int64Value == 4555235)
+    let thumb = resolved.first(where: { $0.role == "thumb" && $0.kind == "image" })
+    #expect(thumb?.status == "present")
+}
