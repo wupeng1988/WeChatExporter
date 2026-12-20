@@ -38,7 +38,7 @@ bash scripts/build_app.sh
 open fig.app
 ```
 
-> 说明：由于 Homebrew 的 SQLCipher/libzstd 仅提供 arm64 库，当前构建产物为 Apple Silicon 原生应用。
+> 说明：由于 Homebrew 的 SQLCipher/libzstd 仅提供 arm64 库，当前构建产物为 Apple Silicon 原生应用。内置 ffmpeg 为 macOS arm64 构建（来自 eugeneware/ffmpeg-static b6.1.1 的 ffmpeg-darwin-arm64）。
 
 ## 使用流程
 
