@@ -1,0 +1,255 @@
+import Foundation
+import Testing
+@testable import FigCore
+
+private func makeTempDir(_ name: String = "fig-test") throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+@Test func sqliteBasicCRUDAndTransaction() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = try SQLiteDatabase(path: dir.appendingPathComponent("t.db"))
+    try db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, data BLOB)")
+    try db.transaction {
+        try db.execute("INSERT INTO t(name, data) VALUES (?, ?)", [.text("a"), .blob(Data([1, 2, 3]))])
+        try db.execute("INSERT INTO t(name, data) VALUES (?, ?)", [.text("b"), .blob(Data())])
+    }
+    let rows = try db.query("SELECT id, name, data FROM t ORDER BY id")
+    #expect(rows.count == 2)
+    #expect(rows[0].stringValue(1) == "a")
+    #expect(rows[0].blob(2) == Data([1, 2, 3]))
+    #expect(rows[1].stringValue(1) == "b")
+
+    #expect(throws: Error.self) {
+        try db.transaction {
+            try db.execute("INSERT INTO t(name) VALUES ('rolled-back')")
+            throw FigError.io("boom")
+        }
+    }
+    #expect(try db.queryOne("SELECT COUNT(*) FROM t")?.int64(0) == 2)
+    db.close()
+}
+
+@Test func sqliteUserVersionAndTables() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = try SQLiteDatabase(path: dir.appendingPathComponent("v.db"))
+    #expect(try db.userVersion() == 0)
+    try db.setUserVersion(3)
+    #expect(try db.userVersion() == 3)
+    try db.execute("CREATE TABLE foo(x INTEGER)")
+    #expect(try db.tableExists("foo"))
+    #expect(try !db.tableExists("bar"))
+    #expect(try db.columnNames(table: "foo") == ["x"])
+    db.close()
+}
+
+@Test func configStoreStorageRootAndAccounts() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let paths = FigPaths(appSupport: dir.appendingPathComponent("support"))
+    let store = try ConfigStore(paths: paths)
+    #expect(store.storageRoot.standardizedFileURL.path == paths.defaultDataRoot.standardizedFileURL.path)
+    let custom = dir.appendingPathComponent("external")
+    try store.setString(custom.path, for: SettingsKey.storageRoot)
+    #expect(store.storageRoot.standardizedFileURL.path == custom.standardizedFileURL.path)
+
+    try store.setBool(true, for: SettingsKey.autoBackupAfterSync)
+    #expect(store.bool(for: SettingsKey.autoBackupAfterSync))
+    try store.setInt(7, for: SettingsKey.cloudRetentionCount)
+    #expect(store.int(for: SettingsKey.cloudRetentionCount) == 7)
+
+    try store.upsertAccount(AccountInfo(accountID: "wxid_abc_1234", displayName: "A"))
+    #expect(store.accounts().count == 1)
+    #expect(store.storageRoot(for: "wxid_abc_1234").path == custom.path)
+    let override = dir.appendingPathComponent("override")
+    try store.upsertAccount(AccountInfo(accountID: "wxid_abc_1234", displayName: "A2", dataRootOverride: override.path))
+    #expect(store.storageRoot(for: "wxid_abc_1234").path == override.path)
+    #expect(store.accounts().first?.displayName == "A2")
+}
+
+@Test func mediaStoreContentAddressingAndDedup() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = MediaStore(accountDirectory: dir.appendingPathComponent("acct"))
+    let a = try store.storeData(Data("hello".utf8), ext: ".TXT")
+    let b = try store.storeData(Data("hello".utf8), ext: "txt")
+    #expect(a.sha256 == b.sha256)
+    #expect(a.relativePath == b.relativePath)
+    #expect(a.relativePath.hasPrefix("media/"))
+    #expect(a.relativePath.hasSuffix(".txt"))
+    #expect(store.exists(a.relativePath))
+
+    let source = dir.appendingPathComponent("big.bin")
+    try Data(repeating: 0x41, count: 2_500_000).write(to: source)
+    let fromFile = try store.storeFile(at: source)
+    #expect(fromFile.size == 2_500_000)
+    #expect(store.exists(fromFile.relativePath))
+    #expect(try Data(contentsOf: store.url(for: fromFile.relativePath)).count == 2_500_000)
+}
+
+@Test func accountSchemaMigrateAndConversationMessageRoundTrip() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    #expect(try store.db.userVersion() == AccountSchema.currentVersion)
+    #expect(try store.db.tableExists("message_fts"))
+
+    let convID = try store.upsertConversation(
+        username: "wxid_friend", kind: "friend", displayName: "好友",
+        lastTimestamp: 100, sortTimestamp: 100, summary: "你好"
+    )
+    #expect(convID > 0)
+    let again = try store.upsertConversation(
+        username: "wxid_friend", kind: "friend", displayName: "好友改名",
+        lastTimestamp: 200, sortTimestamp: 200, summary: "更新"
+    )
+    #expect(convID == again)
+    #expect(try store.conversations().count == 1)
+    #expect(try store.conversation(id: convID)?.summary == "更新")
+
+    let raw = RawSourceMessage(
+        sourceDB: "message_0.db", sourceTable: "Msg_test", localID: 1,
+        serverID: "123", sortSeq: 1000, createTime: 100, rawType: 1,
+        contentText: "你好，世界", contentHash: "hash1"
+    )
+    let (sourceID, changed) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    #expect(changed)
+    let (sourceID2, changed2) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    #expect(sourceID == sourceID2)
+    #expect(!changed2)
+
+    let decoded = DecodedMessage(
+        category: "text", typeBase: 1, senderUsername: "wxid_friend", direction: "incoming",
+        payloadJSON: #"{"Text":"你好，世界"}"#, searchText: "你好，世界"
+    )
+    let msgID = try store.upsertMessage(conversationID: convID, sourceMessageID: sourceID, raw: raw, decoded: decoded)
+    #expect(msgID > 0)
+    let msgs = try store.messages(conversationID: convID)
+    #expect(msgs.count == 1)
+    #expect(msgs[0].category == "text")
+    #expect(msgs[0].searchText == "你好，世界")
+
+    let hits = try store.search(query: "世界")
+    #expect(hits.count == 1)
+    #expect(hits.first?.messageID == msgID)
+    let hits3 = try store.search(query: "好，世")
+    #expect(hits3.count == 1)
+    #expect(try store.search(query: "不存在").isEmpty)
+
+    let att = Attachment(kind: "image", sha256: "abc", storedRelPath: "media/ab/abc.jpg", size: 10, mime: "image/jpeg", status: "present")
+    try store.replaceAttachments(messageID: msgID, attachments: [att])
+    #expect(try store.attachments(messageID: msgID).count == 1)
+    var att2 = att
+    att2.transcription = "x"
+    try store.replaceAttachments(messageID: msgID, attachments: [att2])
+    #expect(try store.attachments(messageID: msgID).last?.transcription == "x")
+
+    var cursor = try store.syncState(conversationID: convID)
+    #expect(cursor.lastSortSeq == 0)
+    cursor.lastSortSeq = 1000
+    cursor.lastLocalID = 1
+    try store.saveSyncState(cursor)
+    #expect(try store.syncState(conversationID: convID).lastLocalID == 1)
+
+    try store.rebuildSearchIndex()
+    #expect(try store.search(query: "世界").count == 1)
+    #expect(try store.totalMessageCount() == 1)
+    #expect(try store.messageCount(conversationID: convID) == 1)
+}
+
+@Test func encryptedAccountDatabaseRequiresPassword() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let accountDir = dir.appendingPathComponent("account")
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "pw123")
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    #expect(convID > 0)
+    store.db.close()
+    let dbURL = accountDir.appendingPathComponent("fig.db")
+    #expect(AccountEncryption.isEncrypted(databaseURL: dbURL))
+
+    // 无密码打开失败
+    #expect(throws: Error.self) {
+        _ = try ArchiveStore(accountID: "acct", accountDirectory: accountDir)
+    }
+    // 错误密码失败
+    #expect(throws: Error.self) {
+        _ = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "wrong")
+    }
+    // 正确密码可以读取
+    let reopened = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "pw123")
+    #expect(try reopened.conversations().count == 1)
+    #expect(try reopened.conversations().first?.displayName == "好友")
+    reopened.db.close()
+}
+
+@Test func accountEncryptionMigratePlaintextToEncryptedAndBack() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let accountDir = dir.appendingPathComponent("account")
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: accountDir)
+    _ = try store.upsertConversation(username: "wxid_x", kind: "friend", displayName: "X")
+    try store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    store.db.close()
+    let dbURL = accountDir.appendingPathComponent("fig.db")
+    #expect(!AccountEncryption.isEncrypted(databaseURL: dbURL))
+
+    try AccountEncryption.encryptDatabase(at: dbURL, password: "secret")
+    #expect(AccountEncryption.isEncrypted(databaseURL: dbURL))
+    #expect(throws: Error.self) { _ = try ArchiveStore(accountID: "acct", accountDirectory: accountDir) }
+    let enc = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "secret")
+    #expect(try enc.conversations().count == 1)
+    enc.db.close()
+
+    try AccountEncryption.decryptDatabase(at: dbURL, password: "secret")
+    #expect(!AccountEncryption.isEncrypted(databaseURL: dbURL))
+    let plain = try ArchiveStore(accountID: "acct", accountDirectory: accountDir)
+    #expect(try plain.conversations().count == 1)
+    plain.db.close()
+}
+
+@Test func processRunnerAugmentsPathAndLocatesFFmpeg() {
+    let env = ProcessRunner.augmentedEnvironment(base: ["PATH": "/usr/bin:/bin"])
+    #expect(env["PATH"]?.contains("/opt/homebrew/bin") == true)
+    #expect(env["PATH"]?.contains("/.local/bin") == true)
+    let homeFfmpeg = NSHomeDirectory() + "/.local/bin/ffmpeg"
+    if FileManager.default.isExecutableFile(atPath: homeFfmpeg) {
+        #expect(env["FFMPEG_PATH"] == homeFfmpeg)
+    }
+    // 不应覆盖已有的 FFMPEG_PATH
+    let custom = ProcessRunner.augmentedEnvironment(base: ["PATH": "/usr/bin:/bin", "FFMPEG_PATH": "/custom/ffmpeg"])
+    #expect(custom["FFMPEG_PATH"] == "/custom/ffmpeg")
+}
+
+@Test func attachmentPaginationAndCount() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友", lastTimestamp: 100, sortTimestamp: 100)
+    for i in 1...5 {
+        let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: Int64(i), serverID: String(i), sortSeq: Int64(i) * 1000, createTime: Int64(i * 100), rawType: 3, contentHash: "h\(i)")
+        let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+        let att = Attachment(kind: "image", sha256: "sha\(i)", storedRelPath: "media/sha\(i)", size: Int64(i), status: "present")
+        _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [att]))
+        // 额外加一个文件附件
+        let fileRaw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: Int64(100 + i), serverID: String(100 + i), sortSeq: Int64(100000 + i), createTime: Int64(1000 + i), rawType: 49, contentHash: "f\(i)")
+        let (fsid, _) = try store.upsertSourceMessage(conversationID: convID, raw: fileRaw)
+        let fatt = Attachment(kind: "file", size: 10, originalName: "f\(i).txt", status: "present")
+        _ = try store.upsertMessage(conversationID: convID, sourceMessageID: fsid, raw: fileRaw, decoded: DecodedMessage(category: "file", typeBase: 49, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [fatt]))
+    }
+    #expect(try store.attachmentsCount(conversationID: convID) == 10)
+    #expect(try store.attachmentsCount(conversationID: convID, kind: "image") == 5)
+    let page1 = try store.attachments(conversationID: convID, kind: "image", limit: 2, offset: 0)
+    let page2 = try store.attachments(conversationID: convID, kind: "image", limit: 2, offset: 2)
+    let page3 = try store.attachments(conversationID: convID, kind: "image", limit: 2, offset: 4)
+    #expect(page1.count == 2)
+    #expect(page2.count == 2)
+    #expect(page3.count == 1)
+    let ids = (page1 + page2 + page3).map { $0.attachment.id }
+    #expect(Set(ids).count == 5)
+    #expect(try store.attachments(conversationID: convID, kind: "file", limit: 10, offset: 0).count == 5)
+}

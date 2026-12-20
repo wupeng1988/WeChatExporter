@@ -1,0 +1,18 @@
+# fig-app 开发进度
+
+- 2026-12-20: 创建 Swift 项目骨架，开始 Phase 0。
+- 2026-12-20: Phase 0 完成：Swift 项目骨架、FigCore（SQLite 封装、配置库、数据目录、CAS 媒体存储、账号库 schema v1、FTS5 搜索、同步状态）；5 项核心测试通过。
+- 2026-12-20: Phase 1 核心完成：FigWeChatSource（账号定位、解密快照定位、源库读取含 zstd 解压、wx-cli 封装、媒体解析图片/视频/语音/文件）、FigSync（消息类型解码注册 + XML 解析、同步引擎增量/append-only/公众号开关/多账号、附件 CAS 归档）；13 项测试全部通过。
+- 2026-12-20: Phase 2 完成：FigCore 增加附件/会话筛选查询、可选 SQLCipher 数据库密码保护与明文↔加密迁移（媒体保持明文）、Keychain 存储；FigSync 增加语音转写（whisper 可选）与图片 OCR（Vision，已测试）；SwiftUI 界面（多账号、会话列表/筛选、消息气泡、图片/视频/语音/文件查看、搜索跳转、附件浏览、导出面板、设置/密码/云备份、外置盘缺失/解锁界面）。
+- 2026-12-20: Phase 3 完成：HTML 导出（index + 按消息边界分页 + 内嵌图片 + 文件链接 + 导航 + manifest）、TXT/JSON 导出；测试覆盖分页/超大消息/转义/多会话/多格式。
+- 2026-12-20: Phase 4 完成：流式 ZIP（DEFLATE + 可选 WinZip AES-256，经 unzip/bsdtar 验证）、一致性备份归档（SQLCipher 数据库用 sqlcipher_export，明文用 Backup API）、阿里云盘辅助脚本与客户端、备份服务（上传重试、保留清理、删除失败队列、进度回调）；测试覆盖加密/重试/保留/队列。
+- 2026-12-20: Phase 5：构建脚本生成 `fig.app`（arm64，内置 wx-cli、silk2wav、wxkeycap.dylib、aliyun_helper.py 与 SQLCipher/OpenSSL/zstd 动态库并重写加载路径）；App 启动冒烟通过。
+- 测试：常规 36 项测试全部通过；真实数据冒烟（解密缓存）与真实媒体解析测试通过（需 FIG_REAL_TEST / FIG_REAL_MEDIA_TEST）。
+- 2026-12-20（迭代 2）：左上角账号下拉改为显示微信昵称（从 fig.db / 解密缓存 contact.db 解析，失败回退账号 ID）；阿里云盘设置新增启用开关，开启/打开设置时自动检查 token 有效性，缺失或失效时在设置内弹出二维码扫码授权窗口（helper 新增 `check-token`、`login-qr` 流式事件；token 独立存于 `~/.aligo/fig.json`）；对应单测新增。
+- 2026-12-20（迭代 3）：同步 `head_image.db` 头像到 CAS 并写入 conversation/contact.avatar_sha256；UI 会话列表与左右消息气泡显示真实头像（缺失回退首字母）；侧栏新增「公众号/服务号消息」折叠分组（点击进入详细列表/返回）；群组会话显示「群组」标签；新增头像同步测试（41 项测试全部通过）。
+- 2026-12-20（迭代 4）：修复图片 hardlink 目录顺序（msg/attach/<dir1 会话>/<dir2 年月>/Img/）导致的图片缺失；同步增加缺失/失败附件重试通道（每次同步重扫 missing/error/pending 附件，恢复后更新数据库）；HTML 导出加入头像（avatars/ + 首字回退）与图片点击放大 lightbox（assets/app.js）；新增恢复测试与真实 EVA 最后一张图片解析测试（43 项常规测试通过，真实媒体测试通过）。
+- 2026-12-20（迭代 5）：修复图片缺失回退：hardlink 无记录时按消息 XML length+31 在会话 attach/Img 中匹配完整 .dat；文件附件支持微信重名 `name(n).ext` 按大小匹配（如 WordReviewPro*.zip）；同步重试阶段新增 present 图片有效性校验与损坏修复（删除损坏 CAS 后重新解码）；修复导出图片 MIME（按文件魔数识别 PNG/JPEG 等，避免 application/octet-stream data URI）；新增重复文件名/损坏修复/真实 EVA 多图与 Adam 缺失图/WordReviewPro 测试（47 项常规测试 + 真实媒体测试全部通过）。
+- 2026-12-20（迭代 6）：定位 App 经 LaunchServices 启动 PATH 精简导致 wx-cli 找不到 ffmpeg，HEVC 图片被写成裸 HEVC 码流（非图片）的根本原因；ProcessRunner 自动补充 ~/.local/bin、Homebrew、conda 等 PATH 并定位 FFMPEG_PATH；MediaResolver 增加裸 HEVC 兜底 ffmpeg 转 PNG，并在非图片输出时不再标记 present；48 项测试全部通过；旧 fig 进程已停止以便重新打开新构建。
+- 2026-12-20（迭代 7）：将 ffmpeg 打包进 `fig.app/Contents/Resources/ffmpeg`（来自本机 ~/.local/bin/ffmpeg，x86_64 静态构建）；ProcessRunner 优先使用 App 内置 ffmpeg 并写入 PATH/FFMPEG_PATH；已用最小环境验证 bundled wx-cli + FFMPEG_PATH 可正确将 HEVC 图片解码为 PNG；48 项测试通过。
+- 2026-12-20（迭代 8）：全局修复：(1) XMLTree 支持群聊媒体消息 "wxid:\n<?xml" 前缀（此前导致所有群聊图片/文件解析失败）；(2) expectedImageLength 优先 XML attrs.length/tplength 而非历史存储 size；(3) 新增缩略图 *_t.dat 回退（status=thumb，后续同步继续尝试完整图）；(4) ParserVersion 升至 2，同步时自动从 source_message 重新解析旧版本消息并解析附件（修复旧库中群聊/OpenIM/EVA 早期图片）；(5) 附件浏览界面支持图片缩略图+点击大图、语音播放/暂停；53 项常规测试 + 真实媒体测试全部通过。
+- 2026-12-20（迭代 9）：附件浏览支持分页加载（每页 60，滚动到底自动加载，显示已加载/总数），新增「显示图片缩略图」复选框默认关闭，开启后仅对可见行异步加载缩略图并缓存；语音播放保持；ArchiveStore 增加 attachments offset 分页与 attachmentsCount；新增分页计数测试（54 项测试通过）。

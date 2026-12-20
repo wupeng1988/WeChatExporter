@@ -1,0 +1,906 @@
+import CryptoKit
+import Foundation
+import Testing
+@testable import FigCore
+@testable import FigWeChatSource
+@testable import FigSync
+
+// MARK: - Fixture
+
+struct SyncFixture {
+    let root: URL
+    let accountID: String
+    let accountDir: URL
+    let dbRoot: URL
+    let archiveDir: URL
+    let account: WeChatAccount
+
+    init(accountID: String = "wxid_self_1234") throws {
+        self.root = FileManager.default.temporaryDirectory.appendingPathComponent("fig-sync-\(UUID().uuidString)", isDirectory: true)
+        self.accountID = accountID
+        self.accountDir = root.appendingPathComponent(accountID, isDirectory: true)
+        self.dbRoot = accountDir.appendingPathComponent("db_storage", isDirectory: true)
+        self.archiveDir = root.appendingPathComponent("figdata/accounts/\(accountID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbRoot.appendingPathComponent("message"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dbRoot.appendingPathComponent("session"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dbRoot.appendingPathComponent("contact"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: accountDir.appendingPathComponent("msg"), withIntermediateDirectories: true)
+        self.account = WeChatAccount(accountID: accountID, accountDirectory: accountDir, dbStorageDirectory: dbRoot, sourceDBRoot: dbRoot)
+        try createBaseSchema()
+    }
+
+    func cleanup() { try? FileManager.default.removeItem(at: root) }
+
+    private func createBaseSchema() throws {
+        let sessionDB = try SQLiteDatabase(path: dbRoot.appendingPathComponent("session/session.db"))
+        try sessionDB.executeScript("""
+        CREATE TABLE SessionTable(
+          username TEXT PRIMARY KEY, type INTEGER, unread_count INTEGER, is_hidden INTEGER,
+          summary TEXT, draft TEXT, last_timestamp INTEGER, sort_timestamp INTEGER,
+          last_msg_type INTEGER, last_msg_sub_type INTEGER, last_msg_sender TEXT,
+          last_sender_display_name TEXT
+        );
+        """)
+        sessionDB.close()
+
+        let contactDB = try SQLiteDatabase(path: dbRoot.appendingPathComponent("contact/contact.db"))
+        try contactDB.executeScript("""
+        CREATE TABLE contact(
+          username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT, alias TEXT, local_type INTEGER,
+          description TEXT, head_img_md5 TEXT, remark_quan_pin TEXT, pin_yin_initial TEXT
+        );
+        """)
+        contactDB.close()
+
+        let msgDB = try SQLiteDatabase(path: dbRoot.appendingPathComponent("message/message_0.db"))
+        try msgDB.executeScript("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY);")
+        try msgDB.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?)", [.text("wxid_self")])
+        try msgDB.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, ?)", [.text("wxid_friend")])
+        msgDB.close()
+    }
+
+    func addSession(username: String, type: Int64 = 0, summary: String = "", lastTS: Int64, sortTS: Int64, hidden: Bool = false) throws {
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("session/session.db"))
+        defer { db.close() }
+        try db.execute(
+            """
+            INSERT INTO SessionTable(username, type, unread_count, is_hidden, summary, draft,
+              last_timestamp, sort_timestamp, last_msg_type, last_msg_sub_type, last_msg_sender, last_sender_display_name)
+            VALUES (?, ?, 0, ?, ?, '', ?, ?, 1, 0, '', '')
+            """,
+            [.text(username), .integer(type), .integer(hidden ? 1 : 0), .text(summary), .integer(lastTS), .integer(sortTS)]
+        )
+    }
+
+    func addContact(username: String, nick: String = "", remark: String = "", localType: Int64 = 1) throws {
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("contact/contact.db"))
+        defer { db.close() }
+        try db.execute(
+            "INSERT OR REPLACE INTO contact(username, nick_name, remark, alias, local_type, description, head_img_md5, remark_quan_pin, pin_yin_initial) VALUES (?, ?, ?, '', ?, '', '', '', '')",
+            [.text(username), .text(nick), .text(remark), .integer(localType)]
+        )
+    }
+
+    func ensureMessageTable(for username: String) throws -> String {
+        let table = SourceReader.tableName(for: username)
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("message/message_0.db"))
+        defer { db.close() }
+        if try !db.tableExists(table) {
+            try db.executeScript("""
+            CREATE TABLE \(table)(
+              local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, sort_seq INTEGER,
+              real_sender_id INTEGER, create_time INTEGER, status INTEGER, upload_status INTEGER,
+              download_status INTEGER, server_seq INTEGER, origin_source INTEGER, source TEXT,
+              message_content TEXT, compress_content TEXT, packed_info_data BLOB,
+              WCDB_CT_message_content INTEGER
+            );
+            """)
+        }
+        return table
+    }
+
+    func insertMessage(
+        username: String, localID: Int64, serverID: Int64 = 0, rawType: Int64 = 1, sortSeq: Int64,
+        realSenderID: Int64 = 2, createTime: Int64? = nil, content: String,
+        compress: String? = nil, packed: Data? = nil, ct: Int64 = 0, source: String? = nil
+    ) throws {
+        let table = try ensureMessageTable(for: username)
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("message/message_0.db"))
+        defer { db.close() }
+        if try db.tableExists(table) {
+            try db.execute(
+                """
+                INSERT OR REPLACE INTO \(table)(local_id, server_id, local_type, sort_seq, real_sender_id,
+                  create_time, status, upload_status, download_status, server_seq, origin_source, source,
+                  message_content, compress_content, packed_info_data, WCDB_CT_message_content)
+                VALUES (?, ?, ?, ?, ?, ?, 3, 0, 0, 0, 0, ?, ?, ?, ?, ?)
+                """,
+                [
+                    .integer(localID), .integer(serverID), .integer(rawType), .integer(sortSeq),
+                    .integer(realSenderID), .integer(createTime ?? sortSeq / 1000),
+                    source.map { .text($0) } ?? .null, .text(content),
+                    compress.map { .text($0) } ?? .null, packed.map { .blob($0) } ?? .null, .integer(ct),
+                ]
+            )
+        }
+    }
+
+    func insertMessageBlob(
+        username: String, localID: Int64, rawType: Int64, sortSeq: Int64, blob: Data, ct: Int64 = 4
+    ) throws {
+        let table = try ensureMessageTable(for: username)
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("message/message_0.db"))
+        defer { db.close() }
+        try db.execute(
+            """
+            INSERT OR REPLACE INTO \(table)(local_id, server_id, local_type, sort_seq, real_sender_id,
+              create_time, status, upload_status, download_status, server_seq, origin_source, source,
+              message_content, compress_content, packed_info_data, WCDB_CT_message_content)
+            VALUES (?, 0, ?, ?, 2, ?, 3, 0, 0, 0, 0, NULL, ?, NULL, NULL, ?)
+            """,
+            [.integer(localID), .integer(rawType), .integer(sortSeq), .integer(sortSeq / 1000), .blob(blob), .integer(ct)]
+        )
+    }
+
+    func ensureAvatarTable() throws {
+        let dir = dbRoot.appendingPathComponent("head_image", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try SQLiteDatabase(path: dir.appendingPathComponent("head_image.db"))
+        try db.executeScript("CREATE TABLE IF NOT EXISTS head_image(username TEXT PRIMARY KEY, md5 TEXT, image_buffer BLOB, update_time INTEGER);")
+        db.close()
+    }
+
+    func addAvatar(username: String, data: Data, md5: String = "md5") throws {
+        try ensureAvatarTable()
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("head_image/head_image.db"))
+        defer { db.close() }
+        try db.execute(
+            "INSERT OR REPLACE INTO head_image(username, md5, image_buffer, update_time) VALUES (?, ?, ?, 100)",
+            [.text(username), .text(md5), .blob(data)]
+        )
+    }
+
+    func deleteMessage(username: String, localID: Int64) throws {
+        let table = SourceReader.tableName(for: username)
+        let db = try SQLiteDatabase(path: dbRoot.appendingPathComponent("message/message_0.db"))
+        defer { db.close() }
+        try db.execute("DELETE FROM \(table) WHERE local_id = ?", [.integer(localID)])
+    }
+
+    func sync(options: SyncOptions = SyncOptions(includeOfficialAccounts: false, rescanOverlapSeconds: 0, resolveMedia: true), wxCli: WxCliTool? = nil) throws -> SyncReport {
+        let engine = try SyncEngine(account: account, archiveDirectory: archiveDir, sourceRoot: dbRoot, wxCli: wxCli)
+        defer { engine.store.db.close() }
+        return try engine.sync(options: options)
+    }
+}
+
+// MARK: - Decoder tests
+
+@Test func decoderHandlesTextAndTypeSplitting() {
+    let decoder = MessageDecoder(selfUsername: "wxid_self")
+    let row = SourceMessageRow(
+        conversationUsername: "wxid_friend", sourceDB: "message_0.db",
+        sourceTable: "Msg_x", localID: 1, serverID: "10", sortSeq: 1000, createTime: 1,
+        rawType: 1, senderUsername: "wxid_friend", rawStatus: 3, rawUploadStatus: 0,
+        rawDownloadStatus: 0, contentText: "你好", contentBlob: nil, compressContent: nil,
+        packedInfo: nil, rawSource: nil, extraJSON: "{}"
+    )
+    let decoded = decoder.decode(row)
+    #expect(decoded.category == MessageCategory.text)
+    #expect(decoded.searchText == "你好")
+    #expect(decoded.direction == "incoming")
+    #expect(decoded.payloadJSON.contains("你好"))
+
+    // 49 << 32 | 6 => 文件类型
+    let fileType: Int64 = (6 << 32) | 49
+    #expect(Int64(UInt64(bitPattern: fileType) & 0xFFFF_FFFF) == 49)
+    #expect(Int64(UInt64(bitPattern: fileType) >> 32) == 6)
+}
+
+@Test func decoderImageVideoVoiceSticker() {
+    let decoder = MessageDecoder(selfUsername: "wxid_self")
+    func makeRow(type: Int64, content: String) -> SourceMessageRow {
+        SourceMessageRow(
+            conversationUsername: "wxid_friend", sourceDB: "message_0.db", sourceTable: "Msg_x",
+            localID: 1, serverID: "99", sortSeq: 1, createTime: 1, rawType: type,
+            senderUsername: "wxid_friend", rawStatus: 3, rawUploadStatus: 0, rawDownloadStatus: 0,
+            contentText: content, contentBlob: nil, compressContent: nil, packedInfo: nil,
+            rawSource: nil, extraJSON: "{}"
+        )
+    }
+
+    let image = decoder.decode(makeRow(type: 3, content: #"<msg><img md5="abc123" cdnthumbwidth="100" cdnthumbheight="50" aeskey="k"/></msg>"#))
+    #expect(image.category == MessageCategory.image)
+    #expect(image.payloadJSON.contains("abc123"))
+    #expect(image.attachments.first?.kind == "image")
+    #expect(image.attachments.first?.extraJSON.contains("abc123") == true)
+    #expect(image.attachments.first?.width == 100)
+
+    let video = decoder.decode(makeRow(type: 43, content: #"<msg><videomsg md5="vid123" playlength="12" length="34567"/></msg>"#))
+    #expect(video.category == MessageCategory.video)
+    #expect(video.attachments.first?.kind == "video")
+    #expect(video.attachments.first?.durationMs == 12)
+
+    let voice = decoder.decode(makeRow(type: 34, content: #"<msg><voicemsg voicelength="5000" length="1234" endflag="1"/></msg>"#))
+    #expect(voice.category == MessageCategory.voice)
+    #expect(voice.attachments.first?.kind == "voice")
+    #expect(voice.attachments.first?.durationMs == 5000)
+
+    let sticker = decoder.decode(makeRow(type: 47, content: #"<msg><emoji md5="emo123" len="100"/></msg>"#))
+    #expect(sticker.category == MessageCategory.sticker)
+    #expect(sticker.attachments.first?.kind == "sticker")
+}
+
+@Test func decoderAppMessagesAndSystem() {
+    let decoder = MessageDecoder(selfUsername: "wxid_self")
+    func makeRow(type: Int64, content: String) -> SourceMessageRow {
+        SourceMessageRow(
+            conversationUsername: "wxid_friend", sourceDB: "message_0.db", sourceTable: "Msg_x",
+            localID: 1, serverID: "99", sortSeq: 1, createTime: 1, rawType: type,
+            senderUsername: "wxid_friend", rawStatus: 3, rawUploadStatus: 0, rawDownloadStatus: 0,
+            contentText: content, contentBlob: nil, compressContent: nil, packedInfo: nil,
+            rawSource: nil, extraJSON: "{}"
+        )
+    }
+
+    let fileXML = """
+    <msg><appmsg appid="wx1"><title>report.pdf</title><des></des><type>6</type><appattach><totallen>2048</totallen><attachid>@cdn_xxx</attachid><fileext>pdf</fileext><aeskey>aa</aeskey></appattach><md5>filemd5</md5></appmsg></msg>
+    """
+    let file = decoder.decode(makeRow(type: (6 << 32) | 49, content: fileXML))
+    #expect(file.category == MessageCategory.file)
+    #expect(file.searchText == "report.pdf")
+    #expect(file.attachments.first?.originalName == "report.pdf")
+    #expect(file.attachments.first?.size == 2048)
+    #expect(file.attachments.first?.mime == "application/pdf")
+
+    let linkXML = """
+    <msg><appmsg><title>一篇文章</title><des>摘要内容</des><url>https://example.com/a</url><type>5</type></appmsg></msg>
+    """
+    let link = decoder.decode(makeRow(type: (5 << 32) | 49, content: linkXML))
+    #expect(link.category == MessageCategory.link)
+    #expect(link.searchText.contains("一篇文章"))
+    #expect(link.searchText.contains("摘要内容"))
+    #expect(link.payloadJSON.contains("https://example.com/a"))
+
+    let patXML = #"<msg><appmsg><title>张三 拍了拍 李四</title><type>62</type></appmsg></msg>"#
+    let pat = decoder.decode(makeRow(type: (62 << 32) | 49, content: patXML))
+    #expect(pat.category == MessageCategory.system)
+
+    let revoked = decoder.decode(makeRow(type: 10002, content: #"<sysmsg type="revokemsg"><revokemsg><replacemsg><![CDATA[你撤回了一条消息]]></replacemsg></revokemsg></sysmsg>"#))
+    #expect(revoked.category == MessageCategory.revoke)
+    #expect(revoked.searchText.contains("你撤回了一条消息"))
+
+    let system = decoder.decode(makeRow(type: 10000, content: "对方已通过你的朋友验证"))
+    #expect(system.category == MessageCategory.system)
+    #expect(system.searchText == "对方已通过你的朋友验证")
+
+    let location = decoder.decode(makeRow(type: 48, content: #"<msg><location x="1.2" y="3.4" label="北京市" poiname="天安门"/></msg>"#))
+    #expect(location.category == MessageCategory.card)
+    #expect(location.searchText.contains("天安门"))
+
+    let card = decoder.decode(makeRow(type: 42, content: #"<msg username="wxid_x" nickname="小王" />"#))
+    #expect(card.category == MessageCategory.card)
+    #expect(card.searchText.contains("小王"))
+
+    let unknown = decoder.decode(makeRow(type: 99999, content: "binary"))
+    #expect(unknown.category == MessageCategory.unknown)
+    #expect(unknown.status == "unknown_type")
+    #expect(unknown.payloadJSON.contains("99999"))
+}
+
+@Test func decoderOutgoingDirection() {
+    let decoder = MessageDecoder(selfUsername: "wxid_self")
+    let row = SourceMessageRow(
+        conversationUsername: "wxid_friend", sourceDB: "message_0.db", sourceTable: "Msg_x",
+        localID: 1, serverID: "1", sortSeq: 1, createTime: 1, rawType: 1,
+        senderUsername: "wxid_self", rawStatus: 3, rawUploadStatus: 0, rawDownloadStatus: 0,
+        contentText: "hi", contentBlob: nil, compressContent: nil, packedInfo: nil,
+        rawSource: nil, extraJSON: "{}"
+    )
+    #expect(decoder.decode(row).direction == "outgoing")
+}
+
+// MARK: - Source reader / zstd
+
+@Test func sourceReaderDecodesPlainAndZstdContent() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    try fixture.addContact(username: "wxid_friend", nick: "好友", remark: "备注")
+    try fixture.addSession(username: "wxid_friend", summary: "hi", lastTS: 2000, sortTS: 2000)
+    let xml = #"<msg><img md5="abc" cdnthumbwidth="10" cdnthumbheight="20"/></msg>"#
+    let zstdBase64 = "KLUv/SRCEQIAPG1zZz48aW1nIG1kNT0iYWJjIiBjZG50aHVtYndpZHRoPSIxMCIgY2RudGh1bWJoZWlnaHQ9IjIwIi8+PC9tc2c+ss/iCg=="
+    let compressed = Data(base64Encoded: zstdBase64)!
+    #expect(Zstd.decompress(compressed).flatMap { String(data: $0, encoding: .utf8) } == xml)
+
+    try fixture.insertMessageBlob(username: "wxid_friend", localID: 1, rawType: 3, sortSeq: 1000, blob: compressed, ct: 4)
+    try fixture.insertMessage(username: "wxid_friend", localID: 2, rawType: 1, sortSeq: 2000, content: "plain text")
+
+    let reader = SourceReader(dbRoot: fixture.dbRoot)
+    let sessions = try reader.readSessions()
+    #expect(sessions.count == 1)
+    #expect(sessions.first?.username == "wxid_friend")
+    #expect(sessions.first?.summary == "hi")
+    let contacts = try reader.readContacts()
+    #expect(contacts.first?.displayName == "备注")
+    let rows = try reader.readMessages(for: "wxid_friend")
+    #expect(rows.count == 2)
+    #expect(rows[0].contentText == xml)
+    #expect(rows[0].contentBlob == compressed)
+    #expect(rows[1].contentText == "plain text")
+    #expect(rows[0].senderUsername == "wxid_friend")
+}
+
+// MARK: - Sync engine
+
+@Test func syncEngineEndToEndIncrementalAndAppendOnly() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友", remark: "老朋友")
+    try fixture.addSession(username: friend, summary: "第一条", lastTS: 3000, sortTS: 3000)
+    try fixture.insertMessage(username: friend, localID: 1, serverID: 101, rawType: 1, sortSeq: 1000, content: "第一条")
+    try fixture.insertMessage(username: friend, localID: 2, serverID: 102, rawType: 1, sortSeq: 2000, realSenderID: 1, content: "第二条回复")
+    try fixture.insertMessage(username: friend, localID: 3, rawType: 999, sortSeq: 3000, content: "未知类型")
+
+    var report = try fixture.sync()
+    #expect(report.conversationsSynced == 1)
+    #expect(report.messagesSeen == 3)
+    #expect(report.messagesInserted == 3)
+    #expect(report.messagesUpdated == 0)
+
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    #expect(try store.conversations().count == 1)
+    #expect(try store.conversation(username: friend)?.displayName == "老朋友")
+    let messages = try store.allMessages(conversationID: try #require(try store.conversation(username: friend)?.id))
+    #expect(messages.count == 3)
+    #expect(messages[0].searchText == "第一条")
+    #expect(messages[1].direction == "outgoing")
+    #expect(messages[2].category == "unknown")
+    #expect(messages[2].status == "unknown_type")
+    let hits = try store.search(query: "第一条")
+    #expect(hits.count == 1)
+
+    // 第二次同步：无新消息
+    report = try fixture.sync()
+    #expect(report.messagesSeen == 0)
+    #expect(report.messagesInserted == 0)
+
+    // 新增一条消息
+    try fixture.insertMessage(username: friend, localID: 4, serverID: 104, rawType: 1, sortSeq: 4000, content: "第四条新消息")
+    report = try fixture.sync()
+    #expect(report.messagesSeen == 1)
+    #expect(report.messagesInserted == 1)
+    #expect(try store.totalMessageCount() == 4)
+
+    // 微信侧删除：fig 仍保留（append-only）
+    try fixture.deleteMessage(username: friend, localID: 4)
+    report = try fixture.sync()
+    #expect(report.messagesSeen == 0)
+    #expect(try store.totalMessageCount() == 4)
+}
+
+@Test func officialAccountsExcludedByDefaultAndCanBeEnabled() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let official = "gh_123456"
+    try fixture.addContact(username: official, nick: "某公众号")
+    try fixture.addSession(username: official, lastTS: 1000, sortTS: 1000)
+    try fixture.insertMessage(username: official, localID: 1, rawType: 1, sortSeq: 1000, content: "公众号文章")
+
+    var report = try fixture.sync(options: SyncOptions(includeOfficialAccounts: false, rescanOverlapSeconds: 0, resolveMedia: false))
+    #expect(report.conversationsTotal == 0)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let conv = try #require(try store.conversation(username: official))
+    #expect(conv.included == false)
+    #expect(try store.totalMessageCount() == 0)
+
+    report = try fixture.sync(options: SyncOptions(includeOfficialAccounts: true, rescanOverlapSeconds: 0, resolveMedia: false))
+    #expect(report.conversationsTotal == 1)
+    #expect(report.messagesInserted == 1)
+    #expect(try store.totalMessageCount() == 1)
+}
+
+@Test func syncEngineResolvesImageAndFileAttachmentsIntoCAS() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 2000, sortTS: 2000)
+
+    // 图片：通过 hardlink.db 映射到 attach 目录中的普通 jpg（无需解密）
+    let md5 = "489e4abc65c50d09a2b7d762b0ac6f02"
+    let dir2Name = "c7ebe42d8686b5d97b20f1951e529d3d"
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(dir2Name)/2026-04/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    let imgData = Data([0xFF, 0xD8, 0xFF, 0xD9, 1, 2, 3, 4])
+    try imgData.write(to: imgDir.appendingPathComponent("photo.jpg"))
+
+    let hardlinkURL = fixture.dbRoot.appendingPathComponent("hardlink/hardlink.db")
+    try FileManager.default.createDirectory(at: hardlinkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let hardlinkDB = try SQLiteDatabase(path: hardlinkURL)
+    try hardlinkDB.executeScript("""
+    CREATE TABLE image_hardlink_info_v4(md5_hash INTEGER, md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, modify_time INTEGER, dir1 INTEGER, dir2 INTEGER, _rowid_ INTEGER PRIMARY KEY ASC, extra_buffer BLOB);
+    CREATE TABLE dir2id(username TEXT PRIMARY KEY);
+    """)
+    try hardlinkDB.execute("INSERT INTO dir2id(rowid, username) VALUES (1, '2026-04')")
+    try hardlinkDB.execute("INSERT INTO dir2id(rowid, username) VALUES (2, ?)", [.text(dir2Name)])
+    // 微信实际目录：msg/attach/<dir1=会话hash>/<dir2=年月>/Img/<file_name>
+    try hardlinkDB.execute(
+        "INSERT INTO image_hardlink_info_v4(md5, type, file_name, file_size, dir1, dir2) VALUES (?, 2, 'photo.jpg', ?, 2, 1)",
+        [.text(md5), .integer(Int64(imgData.count))]
+    )
+    hardlinkDB.close()
+
+    // 文件：msg/file 下的普通文件
+    let fileDir = fixture.accountDir.appendingPathComponent("msg/file/2026-01", isDirectory: true)
+    try FileManager.default.createDirectory(at: fileDir, withIntermediateDirectories: true)
+    let fileData = Data("hello attachment".utf8)
+    try fileData.write(to: fileDir.appendingPathComponent("report.txt"))
+
+    let imageXML = "<msg><img md5=\"\(md5)\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    let fileXML = "<msg><appmsg><title>report.txt</title><type>6</type><appattach><totallen>16</totallen><attachid>@cdn_x</attachid><fileext>txt</fileext></appattach><md5>filemd5</md5></appmsg></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: 1000, content: imageXML)
+    try fixture.insertMessage(username: friend, localID: 2, rawType: (6 << 32) | 49, sortSeq: 2000, content: fileXML)
+    // 缺失的语音文件
+    try fixture.insertMessage(username: friend, localID: 3, rawType: 34, sortSeq: 3000, content: #"<msg><voicemsg voicelength="1000"/></msg>"#)
+
+    let report = try fixture.sync()
+    #expect(report.messagesInserted == 3)
+    #expect(report.attachmentsStored == 2)
+    #expect(report.attachmentsMissing == 1)
+
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let messages = try store.allMessages(conversationID: convID)
+    let imageAttachment = try #require(messages[0].attachments.first)
+    #expect(imageAttachment.kind == "image")
+    #expect(imageAttachment.status == "present")
+    #expect(imageAttachment.mime == "image/jpeg")
+    let storedImage = try Data(contentsOf: store.media.url(for: try #require(imageAttachment.storedRelPath)))
+    #expect(storedImage == imgData)
+
+    let fileAttachment = try #require(messages[1].attachments.first)
+    #expect(fileAttachment.kind == "file")
+    #expect(fileAttachment.status == "present")
+    #expect(fileAttachment.originalName == "report.txt")
+    let storedFile = try Data(contentsOf: store.media.url(for: try #require(fileAttachment.storedRelPath)))
+    #expect(storedFile == fileData)
+
+    let voiceAttachment = try #require(messages[2].attachments.first)
+    #expect(voiceAttachment.kind == "voice")
+    #expect(voiceAttachment.status == "missing")
+}
+
+@Test func syncEngineWithEncryptedArchiveDatabase() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 1, sortSeq: 1000, content: "加密数据库消息")
+
+    let engine = try SyncEngine(account: fixture.account, archiveDirectory: fixture.archiveDir, sourceRoot: fixture.dbRoot, wxCli: nil, password: "secret123")
+    let report = try engine.sync(options: SyncOptions(includeOfficialAccounts: false, rescanOverlapSeconds: 0, resolveMedia: false))
+    #expect(report.messagesInserted == 1)
+    #expect(try engine.store.search(query: "加密数据库").count == 1)
+    engine.store.db.close()
+
+    let dbURL = FigPaths.databaseURL(accountDirectory: fixture.archiveDir)
+    #expect(AccountEncryption.isEncrypted(databaseURL: dbURL))
+    #expect(throws: Error.self) { _ = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir) }
+    let reopened = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir, password: "secret123")
+    #expect(try reopened.totalMessageCount() == 1)
+    reopened.db.close()
+}
+
+@Test func sourcePreparerReturnsPlaintextSourceDirectly() async throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let root = try await SourcePreparer.prepareSourceRoot(for: fixture.account, wxCli: nil)
+    #expect(root.standardizedFileURL.path == fixture.dbRoot.standardizedFileURL.path)
+}
+
+#if canImport(CoreText)
+import CoreText
+import ImageIO
+
+private func makeTextImage(text: String, to url: URL, width: Int = 800, height: Int = 240) throws {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+        throw FigError.io("无法创建位图上下文")
+    }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 84, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
+    ]
+    let attrString = NSAttributedString(string: text, attributes: attrs)
+    let line = CTLineCreateWithAttributedString(attrString)
+    ctx.textPosition = CGPoint(x: 30, y: 90)
+    CTLineDraw(line, ctx)
+    guard let image = ctx.makeImage(),
+          let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
+        throw FigError.io("无法创建 PNG")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { throw FigError.io("PNG 写入失败") }
+}
+
+@Test func imageOCRRecognizesTextAndUpdatesSearch() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fig-ocr-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let png = dir.appendingPathComponent("text.png")
+    try makeTextImage(text: "HELLO FIG 2026", to: png)
+    let recognized = ImageOCRService.recognizeText(in: png)
+    #expect(recognized?.uppercased().contains("HELLO") == true, "OCR 结果：\(recognized ?? "nil")")
+
+    let accountDir = dir.appendingPathComponent("account")
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: accountDir)
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    let stored = try store.media.storeFile(at: png)
+    let attachment = FigCore.Attachment(kind: "image", sha256: stored.sha256, storedRelPath: stored.relativePath, size: stored.size, mime: "image/png", status: "present")
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, sortSeq: 1000, createTime: 1000, rawType: 3, contentHash: "h")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [attachment]))
+    let report = PostProcessor.run(store: store, voiceEnabled: false, ocrEnabled: true)
+    #expect(report.ocrImages == 1)
+    let updated = try store.attachments(messageID: try #require(store.db.queryOne("SELECT id FROM message LIMIT 1")?.int64(0)).self)
+    _ = updated
+    #expect(try store.search(query: "HELLO").count == 1)
+    store.db.close()
+}
+#endif
+
+@Test func locateSelfNicknameFromContactDB() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fig-nick-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let dbURL = dir.appendingPathComponent("contact.db")
+    let db = try SQLiteDatabase(path: dbURL)
+    try db.executeScript("CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT);")
+    try db.execute("INSERT INTO contact(username, nick_name, remark) VALUES ('wxid_self', '我的昵称', '')")
+    db.close()
+    #expect(WeChatAccountLocator.selfNickname(accountID: "wxid_self_1234", contactDBURL: dbURL) == "我的昵称")
+
+    let db2 = try SQLiteDatabase(path: dbURL)
+    try db2.execute("UPDATE contact SET remark = '备注名' WHERE username = 'wxid_self'")
+    db2.close()
+    #expect(WeChatAccountLocator.selfNickname(accountID: "wxid_self_1234", contactDBURL: dbURL) == "备注名")
+}
+
+@Test func crossAccountNicknameLookupUsesNickNameOnly() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fig-nick2-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let dbURL = dir.appendingPathComponent("contact.db")
+    let db = try SQLiteDatabase(path: dbURL)
+    try db.executeScript("CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT);")
+    try db.execute("INSERT INTO contact(username, nick_name, remark) VALUES ('wxid_target', '真实昵称', '对方给我的备注')")
+    db.close()
+    #expect(WeChatAccountLocator.nicknameFromContactDB(contactDBURL: dbURL, username: "wxid_target") == "真实昵称")
+    #expect(WeChatAccountLocator.nicknameFromContactDB(contactDBURL: dbURL, username: "wxid_missing") == nil)
+}
+
+
+@Test func syncEngineSyncsAvatarsToConversationAndContact() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    let group = "12345@chatroom"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    try fixture.addSession(username: group, type: 2, lastTS: 2000, sortTS: 2000)
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 1, sortSeq: 1000, content: "hi")
+    let friendAvatar = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5])
+    let groupAvatar = Data([0xFF, 0xD8, 0xFF, 0xE0, 9, 8, 7, 6])
+    try fixture.addAvatar(username: friend, data: friendAvatar)
+    try fixture.addAvatar(username: group, data: groupAvatar)
+
+    let report = try fixture.sync()
+    #expect(report.messagesInserted >= 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let friendConv = try #require(try store.conversation(username: friend))
+    #expect(friendConv.avatarSha256 == MediaStore.sha256Hex(friendAvatar))
+    let groupConv = try #require(try store.conversation(username: group))
+    #expect(groupConv.avatarSha256 == MediaStore.sha256Hex(groupAvatar))
+    let convID = friendConv.id
+    let msg = try #require(try store.allMessages(conversationID: convID).first)
+    #expect(msg.category == "text")
+    // 联系人头像
+    let row = try #require(try store.db.queryOne("SELECT avatar_sha256 FROM contact WHERE username = ?", [.text(friend)]))
+    #expect(row.string(0) == MediaStore.sha256Hex(friendAvatar))
+    #expect(try store.avatarSha(for: friend) == MediaStore.sha256Hex(friendAvatar))
+    // CAS 文件存在且内容正确
+    let rel = MediaStore.relativePath(hash: MediaStore.sha256Hex(friendAvatar), ext: "jpg")
+    let stored = try Data(contentsOf: store.media.url(for: rel))
+    #expect(stored == friendAvatar)
+}
+
+
+@Test func syncRetriesPreviouslyMissingAttachments() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 2000, sortTS: 2000)
+    let fileXML = "<msg><appmsg><title>late-file.txt</title><type>6</type><appattach><totallen>11</totallen><attachid>@cdn_y</attachid><fileext>txt</fileext></appattach><md5>latefilemd5</md5></appmsg></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: (6 << 32) | 49, sortSeq: 1000, content: fileXML)
+
+    // 首次同步时文件尚未下载 -> 附件 missing
+    var report = try fixture.sync()
+    #expect(report.messagesInserted == 1)
+    #expect(report.attachmentsMissing == 1)
+    #expect(report.attachmentsRecovered == 0)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    var att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "missing")
+
+    // 之后文件出现在微信 msg/file 目录；再次同步应重试并恢复
+    let fileDir = fixture.accountDir.appendingPathComponent("msg/file/2026-02", isDirectory: true)
+    try FileManager.default.createDirectory(at: fileDir, withIntermediateDirectories: true)
+    let fileData = Data("hello retry".utf8)
+    try fileData.write(to: fileDir.appendingPathComponent("late-file.txt"))
+
+    report = try fixture.sync()
+    #expect(report.messagesInserted == 0)
+    #expect(report.attachmentsRetried >= 1)
+    #expect(report.attachmentsRecovered == 1)
+    att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(att.storedRelPath != nil)
+    let stored = try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath)))
+    #expect(stored == fileData)
+}
+
+@Test func syncResolvesDuplicateNamedFilesBySize() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let fileData = Data("0123456789abcdef".utf8) // 16 bytes
+    let fileDir = fixture.accountDir.appendingPathComponent("msg/file/2026-01", isDirectory: true)
+    try FileManager.default.createDirectory(at: fileDir, withIntermediateDirectories: true)
+    try fileData.write(to: fileDir.appendingPathComponent("report(2).txt"))
+    try Data("other".utf8).write(to: fileDir.appendingPathComponent("report(3).txt"))
+    let fileXML = "<msg><appmsg><title>report.txt</title><type>6</type><appattach><totallen>16</totallen><attachid>@cdn_z</attachid><fileext>txt</fileext></appattach><md5>dupfilemd5</md5></appmsg></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: (6 << 32) | 49, sortSeq: 1000, content: fileXML)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msg = try #require(try store.allMessages(conversationID: convID).first)
+    let att = try #require(msg.attachments.first)
+    #expect(att.status == "present")
+    #expect(att.originalName == "report.txt")
+    let stored = try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath)))
+    #expect(stored == fileData)
+}
+
+@Test func syncRepairsCorruptPresentImage() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let md5 = "489e4abc65c50d09a2b7d762b0ac6f02"
+    let dir2Name = "c7ebe42d8686b5d97b20f1951e529d3d"
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(dir2Name)/2026-04/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    let goodImage = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4])
+    try goodImage.write(to: imgDir.appendingPathComponent("photo.jpg"))
+    let hardlinkURL = fixture.dbRoot.appendingPathComponent("hardlink/hardlink.db")
+    try FileManager.default.createDirectory(at: hardlinkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let hdb = try SQLiteDatabase(path: hardlinkURL)
+    try hdb.executeScript("""
+    CREATE TABLE image_hardlink_info_v4(md5_hash INTEGER, md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, modify_time INTEGER, dir1 INTEGER, dir2 INTEGER, _rowid_ INTEGER PRIMARY KEY ASC, extra_buffer BLOB);
+    CREATE TABLE dir2id(username TEXT PRIMARY KEY);
+    """)
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, '2026-04')")
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (2, ?)", [.text(dir2Name)])
+    try hdb.execute("INSERT INTO image_hardlink_info_v4(md5, type, file_name, file_size, dir1, dir2) VALUES (?, 2, 'photo.jpg', ?, 2, 1)", [.text(md5), .integer(Int64(goodImage.count))])
+    hdb.close()
+    let imageXML = "<msg><img md5=\"\(md5)\" length=\"8\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: 1000, content: imageXML)
+
+    var report = try fixture.sync()
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    var att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    let casURL = store.media.url(for: try #require(att.storedRelPath))
+    #expect(try Data(contentsOf: casURL) == goodImage)
+
+    // 模拟历史版本写入的损坏图片（非 PNG/JPEG 数据）
+    try Data([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0C]).write(to: casURL)
+    report = try fixture.sync()
+    #expect(report.attachmentsRecovered >= 1)
+    att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(try Data(contentsOf: casURL) == goodImage)
+}
+
+
+@Test func decoderGroupPrefixedImageXML() {
+    let decoder = MessageDecoder(selfUsername: "wxid_self")
+    let xml = "wxid_abc123:\n<?xml version=\"1.0\"?>\n<msg><img md5=\"7076dc0d589ceb4346fb82170802421c\" length=\"365635\" cdnthumbwidth=\"183\" cdnthumbheight=\"410\"/></msg>"
+    let row = SourceMessageRow(
+        conversationUsername: "123@chatroom", sourceDB: "message_0.db", sourceTable: "Msg_x",
+        localID: 74, serverID: "1", sortSeq: 1, createTime: 1, rawType: 3,
+        senderUsername: "wxid_abc123", rawStatus: 3, rawUploadStatus: 0, rawDownloadStatus: 0,
+        contentText: xml, contentBlob: nil, compressContent: nil, packedInfo: nil,
+        rawSource: nil, extraJSON: "{}"
+    )
+    let decoded = decoder.decode(row)
+    #expect(decoded.category == MessageCategory.image)
+    #expect(decoded.payloadJSON.contains("7076dc0d589ceb4346fb82170802421c"))
+    #expect(decoded.attachments.first?.kind == "image")
+    #expect(decoded.attachments.first?.size == 365635)
+    #expect(decoded.attachments.first?.extraJSON.contains("7076dc0d589ceb4346fb82170802421c") == true)
+}
+
+private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
+    let script = dir.appendingPathComponent("fake-wx-cli.sh")
+    let body = """
+    #!/bin/sh
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then shift; out="$1"; fi
+      shift
+    done
+    printf '\\377\\330\\377\\340FAKEJPEG' > "$out"
+    exit 0
+    """
+    try body.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    return WxCliTool(executable: script)!
+}
+
+@Test func syncGroupPrefixedImageResolvesViaHardlink() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let group = "12345@chatroom"
+    try fixture.addContact(username: group, nick: "测试群", localType: 2)
+    try fixture.addSession(username: group, type: 2, lastTS: 1000, sortTS: 1000)
+    let md5 = "7076dc0d589ceb4346fb82170802421c"
+    let convHash = Insecure.MD5.hash(data: Data(group.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-10/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    let imgData = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4])
+    try imgData.write(to: imgDir.appendingPathComponent("photo.jpg"))
+    let hardlinkURL = fixture.dbRoot.appendingPathComponent("hardlink/hardlink.db")
+    try FileManager.default.createDirectory(at: hardlinkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let hdb = try SQLiteDatabase(path: hardlinkURL)
+    try hdb.executeScript("""
+    CREATE TABLE image_hardlink_info_v4(md5_hash INTEGER, md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, modify_time INTEGER, dir1 INTEGER, dir2 INTEGER, _rowid_ INTEGER PRIMARY KEY ASC, extra_buffer BLOB);
+    CREATE TABLE dir2id(username TEXT PRIMARY KEY);
+    """)
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?)", [.text(convHash)])
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (2, '2026-10')")
+    try hdb.execute("INSERT INTO image_hardlink_info_v4(md5, type, file_name, file_size, dir1, dir2) VALUES (?, 2, 'photo.jpg', ?, 2, 1)", [.text(md5), .integer(Int64(imgData.count))])
+    hdb.close()
+    let xml = "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg><img md5=\"\(md5)\" length=\"8\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    try fixture.insertMessage(username: group, localID: 1, rawType: 3, sortSeq: 1000, content: xml)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: group)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath))) == imgData)
+}
+
+@Test func syncImageFallbackUsesXMLengthOverStaleSizeAndThumbnailFallback() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let xml = "<msg><img md5=\"\(md5)\" length=\"16\" cdnthumblength=\"8\"/></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: 1000, content: xml)
+    _ = try fixture.sync() // 无本地文件 -> missing
+
+    let fakeCli = try makeFakeWxCli(in: fixture.root)
+    let convHash = Insecure.MD5.hash(data: Data(friend.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-01/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    // 文件名与 md5 无关，大小 = XML length + 31
+    try Data(repeating: 0x41, count: 47).write(to: imgDir.appendingPathComponent("unrelated.dat"))
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    // 模拟旧版本错误写入的 JSON size（裸 HEVC 大小）
+    try store.db.execute("UPDATE attachment SET size = 10 WHERE message_id = ?", [.integer(msgID)])
+    store.db.close()
+
+    let report = try fixture.sync(wxCli: fakeCli)
+    #expect(report.attachmentsRecovered >= 1)
+    let reopened = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { reopened.db.close() }
+    let att = try #require(try reopened.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+
+    // 缩略图回退：无完整图，只有 size = cdnthumblength + 31 的 *_t.dat
+    let friend2 = "wxid_friend2"
+    try fixture.addContact(username: friend2, nick: "好友2")
+    try fixture.addSession(username: friend2, lastTS: 2000, sortTS: 2000)
+    let md5b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let xmlb = "<msg><img md5=\"\(md5b)\" length=\"0\" cdnthumblength=\"8\"/></msg>"
+    try fixture.insertMessage(username: friend2, localID: 1, rawType: 3, sortSeq: 2000, content: xmlb)
+    let convHash2 = Insecure.MD5.hash(data: Data(friend2.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir2 = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash2)/2026-02/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir2, withIntermediateDirectories: true)
+    try Data(repeating: 0x42, count: 39).write(to: imgDir2.appendingPathComponent("weird_t.dat"))
+    _ = try fixture.sync(wxCli: fakeCli)
+    let reopened2 = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { reopened2.db.close() }
+    let convID2 = try #require(try reopened2.conversation(username: friend2)?.id)
+    let msgID2 = try #require(try reopened2.allMessages(conversationID: convID2).first?.id)
+    let att2 = try #require(try reopened2.attachments(messageID: msgID2).first)
+    #expect(att2.status == "thumb")
+    #expect(att2.storedRelPath != nil)
+}
+
+@Test func syncReparsesOutdatedParserMessages() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let group = "12345@chatroom"
+    try fixture.addContact(username: group, nick: "测试群", localType: 2)
+    try fixture.addSession(username: group, type: 2, lastTS: 1000, sortTS: 1000)
+    let md5 = "7076dc0d589ceb4346fb82170802421c"
+    let convHash = Insecure.MD5.hash(data: Data(group.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-10/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    let imgData = Data([0xFF, 0xD8, 0xFF, 0xE0, 5, 6, 7, 8])
+    try imgData.write(to: imgDir.appendingPathComponent("photo.jpg"))
+    let hardlinkURL = fixture.dbRoot.appendingPathComponent("hardlink/hardlink.db")
+    try FileManager.default.createDirectory(at: hardlinkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let hdb = try SQLiteDatabase(path: hardlinkURL)
+    try hdb.executeScript("""
+    CREATE TABLE image_hardlink_info_v4(md5_hash INTEGER, md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, modify_time INTEGER, dir1 INTEGER, dir2 INTEGER, _rowid_ INTEGER PRIMARY KEY ASC, extra_buffer BLOB);
+    CREATE TABLE dir2id(username TEXT PRIMARY KEY);
+    """)
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?)", [.text(convHash)])
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (2, '2026-10')")
+    try hdb.execute("INSERT INTO image_hardlink_info_v4(md5, type, file_name, file_size, dir1, dir2) VALUES (?, 2, 'photo.jpg', ?, 2, 1)", [.text(md5), .integer(Int64(imgData.count))])
+    hdb.close()
+    let xml = "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg><img md5=\"\(md5)\" length=\"8\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    try fixture.insertMessage(username: group, localID: 1, rawType: 3, sortSeq: 1000, content: xml)
+
+    _ = try fixture.sync()
+    // 模拟旧解析器结果：消息版本为 1、附件丢失 md5 且状态缺失
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    try store.db.execute("UPDATE message SET parser_version = 1")
+    try store.db.execute("UPDATE attachment SET status='missing', extra_json='{\"aeskey\":\"\",\"attrs\":{},\"md5\":\"\"}', sha256=NULL, stored_rel_path=NULL")
+    store.db.close()
+
+    let report = try fixture.sync()
+    #expect(report.messagesReparsed == 1)
+    let reopened = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { reopened.db.close() }
+    let convID = try #require(try reopened.conversation(username: group)?.id)
+    let msgID = try #require(try reopened.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try reopened.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(try Data(contentsOf: reopened.media.url(for: try #require(att.storedRelPath))) == imgData)
+    #expect(try reopened.db.queryOne("SELECT parser_version FROM message WHERE id = ?", [.integer(msgID)])?.int64(0) == Int64(ParserVersion.current))
+}

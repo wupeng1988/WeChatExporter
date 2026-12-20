@@ -1,0 +1,1064 @@
+import Foundation
+
+public final class ArchiveStore {
+    public let accountID: String
+    public let accountDirectory: URL
+    public let db: SQLiteDatabase
+    public let media: MediaStore
+
+    public init(accountID: String, accountDirectory: URL, password: String? = nil) throws {
+        self.accountID = accountID
+        self.accountDirectory = accountDirectory
+        self.media = MediaStore(accountDirectory: accountDirectory)
+        try FileManager.default.createDirectory(at: accountDirectory, withIntermediateDirectories: true)
+        let dbURL = FigPaths.databaseURL(accountDirectory: accountDirectory)
+        self.db = try SQLiteDatabase(path: dbURL, password: password)
+        try db.execute("PRAGMA journal_mode = WAL")
+        try db.execute("PRAGMA synchronous = NORMAL")
+        try AccountSchema.migrate(db)
+        try media.ensureDirectories()
+    }
+
+    deinit {
+        db.close()
+    }
+
+    // MARK: - Conversations & contacts
+
+    @discardableResult
+    public func upsertConversation(
+        username: String,
+        kind: String,
+        displayName: String,
+        remark: String = "",
+        nickName: String = "",
+        avatarSha256: String? = nil,
+        lastTimestamp: Int64 = 0,
+        sortTimestamp: Int64 = 0,
+        summary: String = "",
+        sourceType: Int64 = 0,
+        included: Bool = true,
+        extraJSON: String = "{}"
+    ) throws -> Int64 {
+        let now = Int64(Date().timeIntervalSince1970)
+        try db.execute(
+            """
+            INSERT INTO conversation(username, kind, display_name, remark, nick_name, avatar_sha256,
+                                     last_timestamp, sort_timestamp, summary, source_type, included,
+                                     extra_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+              kind = excluded.kind,
+              display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE conversation.display_name END,
+              remark = excluded.remark,
+              nick_name = excluded.nick_name,
+              avatar_sha256 = COALESCE(excluded.avatar_sha256, conversation.avatar_sha256),
+              last_timestamp = MAX(conversation.last_timestamp, excluded.last_timestamp),
+              sort_timestamp = MAX(conversation.sort_timestamp, excluded.sort_timestamp),
+              summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE conversation.summary END,
+              source_type = excluded.source_type,
+              extra_json = excluded.extra_json,
+              updated_at = excluded.updated_at
+            """,
+            [
+                .text(username), .text(kind), .text(displayName), .text(remark), .text(nickName),
+                avatarSha256.map { .text($0) } ?? .null,
+                .integer(lastTimestamp), .integer(sortTimestamp), .text(summary),
+                .integer(sourceType), .integer(included ? 1 : 0), .text(extraJSON),
+                .integer(now), .integer(now),
+            ]
+        )
+        let row = try db.queryOne("SELECT id FROM conversation WHERE username = ?", [.text(username)])
+        return row?.int64(0) ?? 0
+    }
+
+    public func setConversationIncluded(conversationID: Int64, included: Bool) throws {
+        try db.execute("UPDATE conversation SET included = ?, updated_at = ? WHERE id = ?", [
+            .integer(included ? 1 : 0), .integer(Int64(Date().timeIntervalSince1970)), .integer(conversationID),
+        ])
+    }
+
+    public func updateConversationLast(conversationID: Int64, timestamp: Int64, summary: String) throws {
+        try db.execute(
+            """
+            UPDATE conversation SET
+              last_timestamp = CASE WHEN ? > last_timestamp THEN ? ELSE last_timestamp END,
+              sort_timestamp = CASE WHEN ? > sort_timestamp THEN ? ELSE sort_timestamp END,
+              summary = CASE WHEN ? > last_timestamp THEN ? ELSE summary END,
+              updated_at = ?
+            WHERE id = ?
+            """,
+            [
+                .integer(timestamp), .integer(timestamp), .integer(timestamp), .integer(timestamp),
+                .integer(timestamp), .text(summary), .integer(Int64(Date().timeIntervalSince1970)), .integer(conversationID),
+            ]
+        )
+    }
+
+    public func upsertContact(
+        username: String,
+        displayName: String,
+        nickName: String,
+        remark: String,
+        kind: String,
+        avatarSha256: String? = nil,
+        extraJSON: String = "{}"
+    ) throws {
+        try db.execute(
+            """
+            INSERT INTO contact(username, display_name, nick_name, remark, kind, avatar_sha256, extra_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+              display_name = excluded.display_name,
+              nick_name = excluded.nick_name,
+              remark = excluded.remark,
+              kind = excluded.kind,
+              avatar_sha256 = COALESCE(excluded.avatar_sha256, contact.avatar_sha256),
+              extra_json = excluded.extra_json,
+              updated_at = excluded.updated_at
+            """,
+            [
+                .text(username), .text(displayName), .text(nickName), .text(remark), .text(kind),
+                avatarSha256.map { .text($0) } ?? .null, .text(extraJSON),
+                .integer(Int64(Date().timeIntervalSince1970)),
+            ]
+        )
+    }
+
+    public func conversations(onlyIncluded: Bool = false) throws -> [Conversation] {
+        let sql = """
+            SELECT id, username, kind, display_name, remark, nick_name, avatar_sha256,
+                   last_timestamp, sort_timestamp, summary, source_type, included, extra_json,
+                   created_at, updated_at
+            FROM conversation
+            \(onlyIncluded ? "WHERE included = 1" : "")
+            ORDER BY sort_timestamp DESC, last_timestamp DESC, id ASC
+            """
+        return try db.query(sql).map(Self.decodeConversation)
+    }
+
+    public func conversation(id: Int64) throws -> Conversation? {
+        let row = try db.queryOne(
+            """
+            SELECT id, username, kind, display_name, remark, nick_name, avatar_sha256,
+                   last_timestamp, sort_timestamp, summary, source_type, included, extra_json,
+                   created_at, updated_at
+            FROM conversation WHERE id = ?
+            """,
+            [.integer(id)]
+        )
+        return row.map(Self.decodeConversation)
+    }
+
+    public func conversation(username: String) throws -> Conversation? {
+        let row = try db.queryOne(
+            """
+            SELECT id, username, kind, display_name, remark, nick_name, avatar_sha256,
+                   last_timestamp, sort_timestamp, summary, source_type, included, extra_json,
+                   created_at, updated_at
+            FROM conversation WHERE username = ?
+            """,
+            [.text(username)]
+        )
+        return row.map(Self.decodeConversation)
+    }
+
+    public func conversationCount() throws -> Int {
+        Int(try db.queryOne("SELECT COUNT(*) FROM conversation")?.int64(0) ?? 0)
+    }
+
+    private static func decodeConversation(_ row: SQLiteRow) -> Conversation {
+        Conversation(
+            id: row.int64(0),
+            username: row.stringValue(1),
+            kind: row.stringValue(2),
+            displayName: row.stringValue(3),
+            remark: row.stringValue(4),
+            nickName: row.stringValue(5),
+            avatarSha256: row.string(6),
+            lastTimestamp: row.int64(7),
+            sortTimestamp: row.int64(8),
+            summary: row.stringValue(9),
+            sourceType: row.int64(10),
+            included: row.int64(11) != 0,
+            extraJSON: row.stringValue(12),
+            createdAt: row.int64(13),
+            updatedAt: row.int64(14)
+        )
+    }
+
+    // MARK: - Source messages
+
+    @discardableResult
+    public func upsertSourceMessage(conversationID: Int64, raw: RawSourceMessage) throws -> (id: Int64, changed: Bool) {
+        let existing = try db.queryOne(
+            "SELECT id, content_hash FROM source_message WHERE conversation_id = ? AND source_db = ? AND source_table = ? AND source_local_id = ?",
+            [.integer(conversationID), .text(raw.sourceDB), .text(raw.sourceTable), .integer(raw.localID)]
+        )
+        let now = Int64(Date().timeIntervalSince1970)
+        if let existing {
+            let id = existing.int64(0)
+            let oldHash = existing.stringValue(1)
+            if oldHash == raw.contentHash {
+                return (id, false)
+            }
+            try db.execute(
+                """
+                UPDATE source_message SET
+                  server_id = ?, sort_seq = ?, create_time = ?, raw_type = ?, raw_status = ?,
+                  raw_upload_status = ?, raw_download_status = ?, raw_content = ?,
+                  raw_content_blob = ?, raw_compress_content = ?, raw_packed_info = ?,
+                  raw_source = ?, raw_extra_json = ?, content_hash = ?, fetched_at = ?
+                WHERE id = ?
+                """,
+                [
+                    .text(raw.serverID), .integer(raw.sortSeq), .integer(raw.createTime), .integer(raw.rawType),
+                    .integer(raw.rawStatus), .integer(raw.rawUploadStatus), .integer(raw.rawDownloadStatus),
+                    raw.contentText.map { .text($0) } ?? .null,
+                    raw.contentBlob.map { .blob($0) } ?? .null,
+                    raw.compressContent.map { .blob($0) } ?? .null,
+                    raw.packedInfo.map { .blob($0) } ?? .null,
+                    raw.rawSource.map { .text($0) } ?? .null,
+                    .text(raw.extraJSON), .text(raw.contentHash), .integer(now), .integer(id),
+                ]
+            )
+            return (id, true)
+        }
+        try db.execute(
+            """
+            INSERT INTO source_message(conversation_id, source_db, source_table, source_local_id,
+              server_id, sort_seq, create_time, raw_type, raw_status, raw_upload_status,
+              raw_download_status, raw_content, raw_content_blob, raw_compress_content,
+              raw_packed_info, raw_source, raw_extra_json, content_hash, fetched_at, parser_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            [
+                .integer(conversationID), .text(raw.sourceDB), .text(raw.sourceTable), .integer(raw.localID),
+                .text(raw.serverID), .integer(raw.sortSeq), .integer(raw.createTime), .integer(raw.rawType),
+                .integer(raw.rawStatus), .integer(raw.rawUploadStatus), .integer(raw.rawDownloadStatus),
+                raw.contentText.map { .text($0) } ?? .null,
+                raw.contentBlob.map { .blob($0) } ?? .null,
+                raw.compressContent.map { .blob($0) } ?? .null,
+                raw.packedInfo.map { .blob($0) } ?? .null,
+                raw.rawSource.map { .text($0) } ?? .null,
+                .text(raw.extraJSON), .text(raw.contentHash), .integer(now),
+            ]
+        )
+        return (db.lastInsertRowID(), true)
+    }
+
+    // MARK: - Messages
+
+    @discardableResult
+    public func upsertMessage(
+        conversationID: Int64,
+        sourceMessageID: Int64,
+        raw: RawSourceMessage,
+        decoded: DecodedMessage
+    ) throws -> Int64 {
+        let now = Int64(Date().timeIntervalSince1970)
+        let existing = try db.queryOne("SELECT id FROM message WHERE source_message_id = ?", [.integer(sourceMessageID)])
+        let messageID: Int64
+
+        if let existing {
+            messageID = existing.int64(0)
+            try db.execute(
+                """
+                UPDATE message SET
+                  conversation_id = ?, server_id = ?, sort_seq = ?, local_id = ?, create_time = ?,
+                  sender_username = ?, direction = ?, type_raw = ?, type_base = ?, subtype = ?,
+                  category = ?, payload_json = ?, search_text = ?, status = ?, parser_version = ?,
+                  source_present = 1, updated_at = ?
+                WHERE id = ?
+                """,
+                [
+                    .integer(conversationID), .text(raw.serverID), .integer(raw.sortSeq), .integer(raw.localID),
+                    .integer(raw.createTime), .text(decoded.senderUsername), .text(decoded.direction),
+                    .integer(raw.rawType), .integer(decoded.typeBase), .integer(decoded.subtype),
+                    .text(decoded.category), .text(decoded.payloadJSON), .text(decoded.searchText),
+                    .text(decoded.status), .integer(Int64(decoded.parserVersion)), .integer(now), .integer(messageID),
+                ]
+            )
+        } else {
+            try db.execute(
+                """
+                INSERT INTO message(conversation_id, source_message_id, server_id, sort_seq, local_id,
+                  create_time, sender_username, direction, type_raw, type_base, subtype, category,
+                  payload_json, search_text, status, parser_version, source_present, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                [
+                    .integer(conversationID), .integer(sourceMessageID), .text(raw.serverID),
+                    .integer(raw.sortSeq), .integer(raw.localID), .integer(raw.createTime),
+                    .text(decoded.senderUsername), .text(decoded.direction), .integer(raw.rawType),
+                    .integer(decoded.typeBase), .integer(decoded.subtype), .text(decoded.category),
+                    .text(decoded.payloadJSON), .text(decoded.searchText), .text(decoded.status),
+                    .integer(Int64(decoded.parserVersion)), .integer(now), .integer(now),
+                ]
+            )
+            messageID = db.lastInsertRowID()
+        }
+
+        // Update source parser_version
+        try db.execute("UPDATE source_message SET parser_version = ? WHERE id = ?", [
+            .integer(Int64(decoded.parserVersion)), .integer(sourceMessageID),
+        ])
+
+        try updateSearchDocument(messageID: messageID, conversationID: conversationID, content: decoded.searchText)
+        try replaceAttachments(messageID: messageID, attachments: decoded.attachments, now: now)
+        return messageID
+    }
+
+    public func updateSearchDocument(messageID: Int64, conversationID: Int64, content: String) throws {
+        try db.execute("DELETE FROM message_fts WHERE message_id = ?", [.integer(messageID)])
+        let old = try db.queryOne("SELECT content FROM search_document WHERE message_id = ?", [.integer(messageID)])
+        let normalized = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized.isEmpty {
+            try db.execute("DELETE FROM search_document WHERE message_id = ?", [.integer(messageID)])
+            _ = old
+            return
+        }
+        try db.execute(
+            """
+            INSERT INTO search_document(message_id, conversation_id, content) VALUES (?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET content = excluded.content, conversation_id = excluded.conversation_id
+            """,
+            [.integer(messageID), .integer(conversationID), .text(normalized)]
+        )
+        try db.execute(
+            "INSERT INTO message_fts(content, message_id, conversation_id) VALUES (?, ?, ?)",
+            [.text(normalized), .integer(messageID), .integer(conversationID)]
+        )
+    }
+
+    public func replaceAttachments(messageID: Int64, attachments: [Attachment], now: Int64 = Int64(Date().timeIntervalSince1970)) throws {
+        let existingRows = try db.query("SELECT sha256, kind, transcription, ocr_text, extra_json FROM attachment WHERE message_id = ?", [.integer(messageID)])
+        var preserved: [String: (transcription: String, ocr: String)] = [:]
+        for row in existingRows {
+            if let sha = row.string(0), !sha.isEmpty {
+                let key = "\(sha)|\(row.stringValue(1))"
+                preserved[key] = (row.stringValue(2), row.stringValue(3))
+            }
+        }
+        try db.execute("DELETE FROM attachment WHERE message_id = ?", [.integer(messageID)])
+        for var item in attachments {
+            if let sha = item.sha256, let old = preserved["\(sha)|\(item.kind)"] {
+                if item.transcription.isEmpty { item.transcription = old.transcription }
+                if item.ocrText.isEmpty { item.ocrText = old.ocr }
+            }
+            try db.execute(
+                """
+                INSERT INTO attachment(message_id, role, kind, sha256, stored_rel_path, size, mime,
+                  original_name, source_rel_path, width, height, duration_ms, status, transcription,
+                  ocr_text, extra_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    .integer(messageID), .text(item.role), .text(item.kind),
+                    item.sha256.map { .text($0) } ?? .null,
+                    item.storedRelPath.map { .text($0) } ?? .null,
+                    .integer(item.size), .text(item.mime), .text(item.originalName),
+                    .text(item.sourceRelPath), item.width.map { .integer(Int64($0)) } ?? .null,
+                    item.height.map { .integer(Int64($0)) } ?? .null,
+                    item.durationMs.map { .integer(Int64($0)) } ?? .null,
+                    .text(item.status), .text(item.transcription), .text(item.ocrText),
+                    .text(item.extraJSON), .integer(now), .integer(now),
+                ]
+            )
+        }
+    }
+
+    public func setMessageSourcePresent(messageID: Int64, present: Bool) throws {
+        try db.execute("UPDATE message SET source_present = ?, updated_at = ? WHERE id = ?", [
+            .integer(present ? 1 : 0), .integer(Int64(Date().timeIntervalSince1970)), .integer(messageID),
+        ])
+    }
+
+    public func messageCount(conversationID: Int64) throws -> Int {
+        Int(try db.queryOne("SELECT COUNT(*) FROM message WHERE conversation_id = ?", [.integer(conversationID)])?.int64(0) ?? 0)
+    }
+
+    public func totalMessageCount() throws -> Int {
+        Int(try db.queryOne("SELECT COUNT(*) FROM message")?.int64(0) ?? 0)
+    }
+
+    public func attachments(messageID: Int64) throws -> [Attachment] {
+        let rows = try db.query(
+            """
+            SELECT id, message_id, role, kind, sha256, stored_rel_path, size, mime, original_name,
+                   source_rel_path, width, height, duration_ms, status, transcription, ocr_text,
+                   extra_json, created_at, updated_at
+            FROM attachment WHERE message_id = ? ORDER BY id ASC
+            """,
+            [.integer(messageID)]
+        )
+        return rows.map(Self.decodeAttachment)
+    }
+
+    /// 按时间倒序取一页消息，返回时按时间正序（便于聊天界面渲染）。
+    public func messages(conversationID: Int64, limit: Int = 100, beforeSortSeq: Int64? = nil, beforeLocalID: Int64? = nil) throws -> [StoredMessage] {
+        var sql = """
+            SELECT id, conversation_id, source_message_id, server_id, sort_seq, local_id, create_time,
+                   sender_username, direction, type_raw, type_base, subtype, category, payload_json,
+                   search_text, status, parser_version, source_present
+            FROM message WHERE conversation_id = ?
+            """
+        var params: [SQLiteValue] = [.integer(conversationID)]
+        if let beforeSortSeq, let beforeLocalID {
+            sql += " AND (sort_seq < ? OR (sort_seq = ? AND local_id < ?))"
+            params.append(.integer(beforeSortSeq))
+            params.append(.integer(beforeSortSeq))
+            params.append(.integer(beforeLocalID))
+        }
+        sql += " ORDER BY sort_seq DESC, local_id DESC LIMIT ?"
+        params.append(.integer(Int64(limit)))
+        let rows = try db.query(sql, params)
+        let messages = try rows.reversed().map { try decodeMessage($0, loadAttachments: true) }
+        return messages
+    }
+
+    public func allMessages(conversationID: Int64) throws -> [StoredMessage] {
+        let rows = try db.query(
+            """
+            SELECT id, conversation_id, source_message_id, server_id, sort_seq, local_id, create_time,
+                   sender_username, direction, type_raw, type_base, subtype, category, payload_json,
+                   search_text, status, parser_version, source_present
+            FROM message WHERE conversation_id = ?
+            ORDER BY sort_seq ASC, local_id ASC
+            """,
+            [.integer(conversationID)]
+        )
+        return try rows.map { try decodeMessage($0, loadAttachments: true) }
+    }
+
+    public func message(id: Int64) throws -> StoredMessage? {
+        let row = try db.queryOne(
+            """
+            SELECT id, conversation_id, source_message_id, server_id, sort_seq, local_id, create_time,
+                   sender_username, direction, type_raw, type_base, subtype, category, payload_json,
+                   search_text, status, parser_version, source_present
+            FROM message WHERE id = ?
+            """,
+            [.integer(id)]
+        )
+        return try row.map { try decodeMessage($0, loadAttachments: true) }
+    }
+
+    public func sourceMessage(id: Int64) throws -> (rawType: Int64, contentText: String?, contentBlob: Data?, extraJSON: String)? {
+        guard let row = try db.queryOne(
+            "SELECT raw_type, raw_content, raw_content_blob, raw_extra_json FROM source_message WHERE id = ?",
+            [.integer(id)]
+        ) else { return nil }
+        return (row.int64(0), row.string(1), row.blob(2), row.stringValue(3))
+    }
+
+    private func decodeMessage(_ row: SQLiteRow, loadAttachments: Bool) throws -> StoredMessage {
+        let id = row.int64(0)
+        return StoredMessage(
+            id: id,
+            conversationId: row.int64(1),
+            sourceMessageId: row.int64(2),
+            serverId: row.stringValue(3),
+            sortSeq: row.int64(4),
+            localId: row.int64(5),
+            createTime: row.int64(6),
+            senderUsername: row.stringValue(7),
+            direction: row.stringValue(8),
+            typeRaw: row.int64(9),
+            typeBase: row.int64(10),
+            subtype: row.int64(11),
+            category: row.stringValue(12),
+            payloadJSON: row.stringValue(13),
+            searchText: row.stringValue(14),
+            status: row.stringValue(15),
+            parserVersion: Int(row.int64(16)),
+            sourcePresent: row.int64(17) != 0,
+            attachments: loadAttachments ? try attachments(messageID: id) : []
+        )
+    }
+
+    private static func decodeAttachment(_ row: SQLiteRow) -> Attachment {
+        Attachment(
+            id: row.int64(0),
+            messageId: row.int64(1),
+            role: row.stringValue(2),
+            kind: row.stringValue(3),
+            sha256: row.string(4),
+            storedRelPath: row.string(5),
+            size: row.int64(6),
+            mime: row.stringValue(7),
+            originalName: row.stringValue(8),
+            sourceRelPath: row.stringValue(9),
+            width: row.int(10).map { Int($0) },
+            height: row.int(11).map { Int($0) },
+            durationMs: row.int(12).map { Int($0) },
+            status: row.stringValue(13),
+            transcription: row.stringValue(14),
+            ocrText: row.stringValue(15),
+            extraJSON: row.stringValue(16),
+            createdAt: row.int64(17),
+            updatedAt: row.int64(18)
+        )
+    }
+
+    // MARK: - Search
+
+    public struct SearchHit: Equatable, Sendable {
+        public let messageID: Int64
+        public let conversationID: Int64
+        public let conversationUsername: String
+        public let conversationName: String
+        public let snippet: String
+        public let createTime: Int64
+    }
+
+    public func search(query: String, conversationID: Int64? = nil, limit: Int = 100) throws -> [SearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var messageIDs: [Int64] = []
+        let useFTS = trimmed.count >= 3
+        if useFTS {
+            let escaped = trimmed.replacingOccurrences(of: "\"", with: "\"\"")
+            let match = "\"\(escaped)\""
+            do {
+                var sql = "SELECT message_id FROM message_fts WHERE message_fts MATCH ?"
+                var params: [SQLiteValue] = [.text(match)]
+                if let conversationID {
+                    sql += " AND conversation_id = ?"
+                    params.append(.integer(conversationID))
+                }
+                sql += " LIMIT ?"
+                params.append(.integer(Int64(limit)))
+                messageIDs = try db.query(sql, params).map { $0.int64(0) }
+            } catch {
+                messageIDs = []
+            }
+        }
+        if messageIDs.isEmpty {
+            var sql = """
+                SELECT m.id FROM message m
+                JOIN search_document s ON s.message_id = m.id
+                WHERE s.content LIKE ? ESCAPE '\\'
+                """
+            let pattern = "%" + trimmed.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_") + "%"
+            var params: [SQLiteValue] = [.text(pattern)]
+            if let conversationID {
+                sql += " AND m.conversation_id = ?"
+                params.append(.integer(conversationID))
+            }
+            sql += " ORDER BY m.create_time DESC, m.id DESC LIMIT ?"
+            params.append(.integer(Int64(limit)))
+            messageIDs = try db.query(sql, params).map { $0.int64(0) }
+        }
+        guard !messageIDs.isEmpty else { return [] }
+        let placeholders = messageIDs.map { _ in "?" }.joined(separator: ",")
+        let rows = try db.query(
+            """
+            SELECT m.id, m.conversation_id, c.username, c.display_name, c.remark, c.nick_name,
+                   m.create_time, COALESCE(s.content, '')
+            FROM message m
+            JOIN conversation c ON c.id = m.conversation_id
+            LEFT JOIN search_document s ON s.message_id = m.id
+            WHERE m.id IN (\(placeholders))
+            ORDER BY m.create_time DESC, m.id DESC
+            """,
+            messageIDs.map { .integer($0) }
+        )
+        return rows.map { row in
+            let display = Self.displayName(remark: row.stringValue(4), nick: row.stringValue(5), fallback: row.stringValue(2))
+            let content = row.stringValue(7)
+            return SearchHit(
+                messageID: row.int64(0),
+                conversationID: row.int64(1),
+                conversationUsername: row.stringValue(2),
+                conversationName: display,
+                snippet: Self.snippet(content: content, query: trimmed),
+                createTime: row.int64(6)
+            )
+        }
+    }
+
+    private static func displayName(remark: String, nick: String, fallback: String) -> String {
+        if !remark.isEmpty { return remark }
+        if !nick.isEmpty { return nick }
+        return fallback
+    }
+
+    private static func snippet(content: String, query: String, radius: Int = 40) -> String {
+        guard let range = content.range(of: query, options: [.caseInsensitive]) else {
+            return String(content.prefix(radius * 2))
+        }
+        let start = content.index(range.lowerBound, offsetBy: -radius, limitedBy: content.startIndex) ?? content.startIndex
+        let end = content.index(range.upperBound, offsetBy: radius, limitedBy: content.endIndex) ?? content.endIndex
+        var result = String(content[start..<end]).replacingOccurrences(of: "\n", with: " ")
+        if start > content.startIndex { result = "…" + result }
+        if end < content.endIndex { result += "…" }
+        return result
+    }
+
+    public func rebuildSearchIndex() throws {
+        try db.transaction {
+            try db.execute("DELETE FROM message_fts")
+            try db.execute("DELETE FROM search_document")
+            let rows = try db.query("SELECT id, conversation_id, search_text FROM message WHERE search_text <> ''")
+            for row in rows {
+                let id = row.int64(0)
+                let conv = row.int64(1)
+                let text = row.stringValue(2)
+                try db.execute("INSERT INTO search_document(message_id, conversation_id, content) VALUES (?, ?, ?)", [.integer(id), .integer(conv), .text(text)])
+                try db.execute("INSERT INTO message_fts(content, message_id, conversation_id) VALUES (?, ?, ?)", [.text(text), .integer(id), .integer(conv)])
+            }
+        }
+    }
+
+    // MARK: - Sync state & runs
+
+    public func syncState(conversationID: Int64) throws -> SyncCursor {
+        guard let row = try db.queryOne(
+            "SELECT conversation_id, last_sort_seq, last_local_id, last_synced_at, last_source_db, backfill_done, error FROM sync_state WHERE conversation_id = ?",
+            [.integer(conversationID)]
+        ) else {
+            return SyncCursor(conversationID: conversationID)
+        }
+        return SyncCursor(
+            conversationID: row.int64(0),
+            lastSortSeq: row.int64(1),
+            lastLocalID: row.int64(2),
+            lastSyncedAt: row.int64(3),
+            lastSourceDB: row.stringValue(4),
+            backfillDone: row.int64(5) != 0,
+            error: row.stringValue(6)
+        )
+    }
+
+    public func saveSyncState(_ cursor: SyncCursor) throws {
+        try db.execute(
+            """
+            INSERT INTO sync_state(conversation_id, last_sort_seq, last_local_id, last_synced_at,
+                                   last_source_db, backfill_done, error)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET
+              last_sort_seq = excluded.last_sort_seq,
+              last_local_id = excluded.last_local_id,
+              last_synced_at = excluded.last_synced_at,
+              last_source_db = excluded.last_source_db,
+              backfill_done = excluded.backfill_done,
+              error = excluded.error
+            """,
+            [
+                .integer(cursor.conversationID), .integer(cursor.lastSortSeq), .integer(cursor.lastLocalID),
+                .integer(cursor.lastSyncedAt), .text(cursor.lastSourceDB),
+                .integer(cursor.backfillDone ? 1 : 0), .text(cursor.error),
+            ]
+        )
+    }
+
+    public func startSyncRun(trigger: String) throws -> Int64 {
+        try db.execute(
+            "INSERT INTO sync_run(started_at, status, trigger, stats_json, error) VALUES (?, 'running', ?, '{}', '')",
+            [.integer(Int64(Date().timeIntervalSince1970)), .text(trigger)]
+        )
+        return db.lastInsertRowID()
+    }
+
+    public func finishSyncRun(id: Int64, status: String, statsJSON: String = "{}", error: String = "") throws {
+        try db.execute(
+            "UPDATE sync_run SET finished_at = ?, status = ?, stats_json = ?, error = ? WHERE id = ?",
+            [.integer(Int64(Date().timeIntervalSince1970)), .text(status), .text(statsJSON), .text(error), .integer(id)]
+        )
+    }
+
+    public func metaValue(_ key: String) -> String? {
+        try? db.queryOne("SELECT value FROM meta WHERE key = ?", [.text(key)])?.string(0)
+    }
+
+    public func setMetaValue(_ key: String, _ value: String) throws {
+        try db.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [.text(key), .text(value)])
+    }
+}
+
+// MARK: - UI / 附件查询扩展
+
+public struct AttachmentWithContext: Equatable, Sendable {
+    public let attachment: Attachment
+    public let messageID: Int64
+    public let conversationID: Int64
+    public let conversationName: String
+    public let conversationUsername: String
+    public let messageTime: Int64
+    public let senderUsername: String
+    public let messageCategory: String
+}
+
+extension ArchiveStore {
+    public func conversations(matching query: String) throws -> [Conversation] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return try conversations() }
+        let pattern = "%" + trimmed
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_") + "%"
+        let rows = try db.query(
+            """
+            SELECT id, username, kind, display_name, remark, nick_name, avatar_sha256,
+                   last_timestamp, sort_timestamp, summary, source_type, included, extra_json,
+                   created_at, updated_at
+            FROM conversation
+            WHERE display_name LIKE ? ESCAPE '\\' OR remark LIKE ? ESCAPE '\\'
+               OR nick_name LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\'
+               OR username LIKE ? ESCAPE '\\'
+            ORDER BY sort_timestamp DESC, last_timestamp DESC, id ASC
+            """,
+            Array(repeating: .text(pattern), count: 5)
+        )
+        return rows.map(Self.decodeConversationRow)
+    }
+
+    private static func decodeConversationRow(_ row: SQLiteRow) -> Conversation {
+        Conversation(
+            id: row.int64(0),
+            username: row.stringValue(1),
+            kind: row.stringValue(2),
+            displayName: row.stringValue(3),
+            remark: row.stringValue(4),
+            nickName: row.stringValue(5),
+            avatarSha256: row.string(6),
+            lastTimestamp: row.int64(7),
+            sortTimestamp: row.int64(8),
+            summary: row.stringValue(9),
+            sourceType: row.int64(10),
+            included: row.int64(11) != 0,
+            extraJSON: row.stringValue(12),
+            createdAt: row.int64(13),
+            updatedAt: row.int64(14)
+        )
+    }
+
+    public func attachments(conversationID: Int64? = nil, kind: String? = nil, limit: Int = 500, offset: Int = 0) throws -> [AttachmentWithContext] {
+        var sql = """
+            SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
+                   a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
+                   a.transcription, a.ocr_text, a.extra_json, a.created_at, a.updated_at,
+                   m.conversation_id, c.display_name, c.remark, c.nick_name, c.username,
+                   m.create_time, m.sender_username, m.category
+            FROM attachment a
+            JOIN message m ON m.id = a.message_id
+            JOIN conversation c ON c.id = m.conversation_id
+            WHERE 1 = 1
+            """
+        var params: [SQLiteValue] = []
+        if let conversationID {
+            sql += " AND m.conversation_id = ?"
+            params.append(.integer(conversationID))
+        }
+        if let kind, !kind.isEmpty {
+            sql += " AND a.kind = ?"
+            params.append(.text(kind))
+        }
+        sql += " ORDER BY m.create_time DESC, a.id ASC LIMIT ? OFFSET ?"
+        params.append(.integer(Int64(limit)))
+        params.append(.integer(Int64(max(0, offset))))
+        let rows = try db.query(sql, params)
+        return rows.map { row in
+            let attachment = Attachment(
+                id: row.int64(0), messageId: row.int64(1), role: row.stringValue(2),
+                kind: row.stringValue(3), sha256: row.string(4), storedRelPath: row.string(5),
+                size: row.int64(6), mime: row.stringValue(7), originalName: row.stringValue(8),
+                sourceRelPath: row.stringValue(9), width: row.int(10).map { Int($0) },
+                height: row.int(11).map { Int($0) }, durationMs: row.int(12).map { Int($0) },
+                status: row.stringValue(13), transcription: row.stringValue(14),
+                ocrText: row.stringValue(15), extraJSON: row.stringValue(16),
+                createdAt: row.int64(17), updatedAt: row.int64(18)
+            )
+            let name: String
+            if !row.stringValue(21).isEmpty { name = row.stringValue(21) }
+            else if !row.stringValue(22).isEmpty { name = row.stringValue(22) }
+            else { name = row.stringValue(23) }
+            return AttachmentWithContext(
+                attachment: attachment,
+                messageID: row.int64(1),
+                conversationID: row.int64(19),
+                conversationName: name,
+                conversationUsername: row.stringValue(23),
+                messageTime: row.int64(24),
+                senderUsername: row.stringValue(25),
+                messageCategory: row.stringValue(26)
+            )
+        }
+    }
+
+    public func attachmentsCount(conversationID: Int64? = nil, kind: String? = nil) throws -> Int {
+        var sql = """
+            SELECT COUNT(*)
+            FROM attachment a
+            JOIN message m ON m.id = a.message_id
+            WHERE 1 = 1
+            """
+        var params: [SQLiteValue] = []
+        if let conversationID {
+            sql += " AND m.conversation_id = ?"
+            params.append(.integer(conversationID))
+        }
+        if let kind, !kind.isEmpty {
+            sql += " AND a.kind = ?"
+            params.append(.text(kind))
+        }
+        return Int(try db.queryOne(sql, params)?.int64(0) ?? 0)
+    }
+
+    public func updateAttachmentText(attachmentID: Int64, transcription: String? = nil, ocrText: String? = nil) throws {
+        guard let row = try db.queryOne("SELECT message_id, transcription, ocr_text FROM attachment WHERE id = ?", [.integer(attachmentID)]) else { return }
+        let messageID = row.int64(0)
+        let newTranscription = transcription ?? row.stringValue(1)
+        let newOCR = ocrText ?? row.stringValue(2)
+        try db.execute(
+            "UPDATE attachment SET transcription = ?, ocr_text = ?, updated_at = ? WHERE id = ?",
+            [.text(newTranscription), .text(newOCR), .integer(Int64(Date().timeIntervalSince1970)), .integer(attachmentID)]
+        )
+        try refreshSearchDocumentForMessage(messageID: messageID)
+    }
+
+    public func refreshSearchDocumentForMessage(messageID: Int64) throws {
+        guard let row = try db.queryOne("SELECT conversation_id, search_text FROM message WHERE id = ?", [.integer(messageID)]) else { return }
+        let conversationID = row.int64(0)
+        var parts = [row.stringValue(1)]
+        let attachRows = try db.query("SELECT transcription, ocr_text, original_name FROM attachment WHERE message_id = ?", [.integer(messageID)])
+        for attach in attachRows {
+            let t = attach.stringValue(0)
+            let o = attach.stringValue(1)
+            let n = attach.stringValue(2)
+            if !t.isEmpty { parts.append(t) }
+            if !o.isEmpty { parts.append(o) }
+            if !n.isEmpty { parts.append(n) }
+        }
+        let combined = parts.filter { !$0.isEmpty }.joined(separator: " ")
+        try updateSearchDocument(messageID: messageID, conversationID: conversationID, content: combined)
+    }
+
+    public func updateAttachmentStatus(attachmentID: Int64, status: String, storedRelPath: String? = nil, sha256: String? = nil, size: Int64? = nil, mime: String? = nil) throws {
+        var updates = ["status = ?", "updated_at = ?"]
+        var params: [SQLiteValue] = [.text(status), .integer(Int64(Date().timeIntervalSince1970))]
+        if let storedRelPath { updates.append("stored_rel_path = ?"); params.append(.text(storedRelPath)) }
+        if let sha256 { updates.append("sha256 = ?"); params.append(.text(sha256)) }
+        if let size { updates.append("size = ?"); params.append(.integer(size)) }
+        if let mime { updates.append("mime = ?"); params.append(.text(mime)) }
+        params.append(.integer(attachmentID))
+        try db.execute("UPDATE attachment SET \(updates.joined(separator: ", ")) WHERE id = ?", params)
+    }
+
+    public func conversationIDsWithMessages() throws -> [Int64] {
+        try db.query("SELECT DISTINCT conversation_id FROM message").map { $0.int64(0) }
+    }
+}
+
+extension ArchiveStore {
+    /// 加载指定消息附近的一段消息（用于搜索结果跳转）。
+    public func messages(conversationID: Int64, aroundSortSeq: Int64, aroundLocalID: Int64, beforeCount: Int = 80, afterCount: Int = 80) throws -> [StoredMessage] {
+        let beforeRows = try db.query(
+            """
+            SELECT id, conversation_id, source_message_id, server_id, sort_seq, local_id, create_time,
+                   sender_username, direction, type_raw, type_base, subtype, category, payload_json,
+                   search_text, status, parser_version, source_present
+            FROM message
+            WHERE conversation_id = ? AND (sort_seq < ? OR (sort_seq = ? AND local_id <= ?))
+            ORDER BY sort_seq DESC, local_id DESC LIMIT ?
+            """,
+            [.integer(conversationID), .integer(aroundSortSeq), .integer(aroundSortSeq), .integer(aroundLocalID), .integer(Int64(beforeCount))]
+        )
+        let afterRows = try db.query(
+            """
+            SELECT id, conversation_id, source_message_id, server_id, sort_seq, local_id, create_time,
+                   sender_username, direction, type_raw, type_base, subtype, category, payload_json,
+                   search_text, status, parser_version, source_present
+            FROM message
+            WHERE conversation_id = ? AND (sort_seq > ? OR (sort_seq = ? AND local_id > ?))
+            ORDER BY sort_seq ASC, local_id ASC LIMIT ?
+            """,
+            [.integer(conversationID), .integer(aroundSortSeq), .integer(aroundSortSeq), .integer(aroundLocalID), .integer(Int64(afterCount))]
+        )
+        let rows = beforeRows.reversed() + afterRows
+        return try rows.map { try decodeMessagePublic($0) }
+    }
+
+    private func decodeMessagePublic(_ row: SQLiteRow) throws -> StoredMessage {
+        let id = row.int64(0)
+        return StoredMessage(
+            id: id,
+            conversationId: row.int64(1),
+            sourceMessageId: row.int64(2),
+            serverId: row.stringValue(3),
+            sortSeq: row.int64(4),
+            localId: row.int64(5),
+            createTime: row.int64(6),
+            senderUsername: row.stringValue(7),
+            direction: row.stringValue(8),
+            typeRaw: row.int64(9),
+            typeBase: row.int64(10),
+            subtype: row.int64(11),
+            category: row.stringValue(12),
+            payloadJSON: row.stringValue(13),
+            searchText: row.stringValue(14),
+            status: row.stringValue(15),
+            parserVersion: Int(row.int64(16)),
+            sourcePresent: row.int64(17) != 0,
+            attachments: try attachments(messageID: id)
+        )
+    }
+}
+
+extension ArchiveStore {
+    /// 更新会话头像（按 username），不存在则忽略。
+    public func setConversationAvatar(username: String, avatarSha256: String) throws {
+        try db.execute(
+            "UPDATE conversation SET avatar_sha256 = ?, updated_at = ? WHERE username = ?",
+            [.text(avatarSha256), .integer(Int64(Date().timeIntervalSince1970)), .text(username)]
+        )
+    }
+
+    /// 确保 contact 表中有该用户并写入头像（不覆盖已有昵称/备注）。
+    public func ensureContactAvatar(username: String, avatarSha256: String) throws {
+        guard !username.isEmpty else { return }
+        let kind: String
+        if username.hasSuffix("@chatroom") { kind = "group" }
+        else if username.hasPrefix("gh_") { kind = "official" }
+        else if username.contains("@openim") { kind = "openim" }
+        else { kind = "friend" }
+        try db.execute(
+            """
+            INSERT INTO contact(username, display_name, nick_name, remark, kind, avatar_sha256, extra_json, updated_at)
+            VALUES (?, ?, '', '', ?, ?, '{}', ?)
+            ON CONFLICT(username) DO UPDATE SET
+              avatar_sha256 = excluded.avatar_sha256,
+              updated_at = excluded.updated_at
+            """,
+            [.text(username), .text(username), .text(kind), .text(avatarSha256), .integer(Int64(Date().timeIntervalSince1970))]
+        )
+    }
+
+    public func avatarSha(for username: String) throws -> String? {
+        guard !username.isEmpty else { return nil }
+        let row = try db.queryOne("SELECT avatar_sha256 FROM contact WHERE username = ?", [.text(username)])
+        if let sha = row?.string(0), !sha.isEmpty { return sha }
+        let conv = try db.queryOne("SELECT avatar_sha256 FROM conversation WHERE username = ?", [.text(username)])
+        if let sha = conv?.string(0), !sha.isEmpty { return sha }
+        return nil
+    }
+}
+
+
+public struct PendingAttachmentRow: Equatable, Sendable {
+    public let attachment: Attachment
+    public let messageID: Int64
+    public let conversationID: Int64
+    public let conversationUsername: String
+    public let serverID: String
+    public let localID: Int64
+    public let createTime: Int64
+}
+
+extension ArchiveStore {
+    /// 查询尚未归档成功的附件（missing/error/pending），用于后续同步重试。
+    public func pendingAttachments(limit: Int = 5000) throws -> [PendingAttachmentRow] {
+        let rows = try db.query(
+            """
+            SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
+                   a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
+                   a.transcription, a.ocr_text, a.extra_json, a.created_at, a.updated_at,
+                   m.conversation_id, m.server_id, m.local_id, m.create_time, c.username
+            FROM attachment a
+            JOIN message m ON m.id = a.message_id
+            JOIN conversation c ON c.id = m.conversation_id
+            WHERE a.status IN ('missing', 'error', 'pending', 'thumb')
+              AND a.kind IN ('image', 'video', 'voice', 'file', 'sticker')
+            ORDER BY m.create_time DESC, a.id ASC
+            LIMIT ?
+            """,
+            [.integer(Int64(limit))]
+        )
+        return rows.map { row in
+            let attachment = Attachment(
+                id: row.int64(0), messageId: row.int64(1), role: row.stringValue(2),
+                kind: row.stringValue(3), sha256: row.string(4), storedRelPath: row.string(5),
+                size: row.int64(6), mime: row.stringValue(7), originalName: row.stringValue(8),
+                sourceRelPath: row.stringValue(9), width: row.int(10).map { Int($0) },
+                height: row.int(11).map { Int($0) }, durationMs: row.int(12).map { Int($0) },
+                status: row.stringValue(13), transcription: row.stringValue(14),
+                ocrText: row.stringValue(15), extraJSON: row.stringValue(16),
+                createdAt: row.int64(17), updatedAt: row.int64(18)
+            )
+            return PendingAttachmentRow(
+                attachment: attachment,
+                messageID: row.int64(1),
+                conversationID: row.int64(19),
+                conversationUsername: row.stringValue(23),
+                serverID: row.stringValue(20),
+                localID: row.int64(21),
+                createTime: row.int64(22)
+            )
+        }
+    }
+
+    /// 查询所有已归档为 present 的指定类型附件（用于校验文件是否仍然有效）。
+    public func presentAttachments(kind: String, limit: Int = 10000) throws -> [PendingAttachmentRow] {
+        let rows = try db.query(
+            """
+            SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
+                   a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
+                   a.transcription, a.ocr_text, a.extra_json, a.created_at, a.updated_at,
+                   m.conversation_id, m.server_id, m.local_id, m.create_time, c.username
+            FROM attachment a
+            JOIN message m ON m.id = a.message_id
+            JOIN conversation c ON c.id = m.conversation_id
+            WHERE a.status = 'present' AND a.kind = ?
+            ORDER BY m.create_time DESC, a.id ASC
+            LIMIT ?
+            """,
+            [.text(kind), .integer(Int64(limit))]
+        )
+        return rows.map { row in
+            let attachment = Attachment(
+                id: row.int64(0), messageId: row.int64(1), role: row.stringValue(2),
+                kind: row.stringValue(3), sha256: row.string(4), storedRelPath: row.string(5),
+                size: row.int64(6), mime: row.stringValue(7), originalName: row.stringValue(8),
+                sourceRelPath: row.stringValue(9), width: row.int(10).map { Int($0) },
+                height: row.int(11).map { Int($0) }, durationMs: row.int(12).map { Int($0) },
+                status: row.stringValue(13), transcription: row.stringValue(14),
+                ocrText: row.stringValue(15), extraJSON: row.stringValue(16),
+                createdAt: row.int64(17), updatedAt: row.int64(18)
+            )
+            return PendingAttachmentRow(
+                attachment: attachment, messageID: row.int64(1), conversationID: row.int64(19),
+                conversationUsername: row.stringValue(23), serverID: row.stringValue(20),
+                localID: row.int64(21), createTime: row.int64(22)
+            )
+        }
+    }
+
+    /// 用重试解析结果更新附件（保留 transcription/ocr_text）。
+    public func updateAttachmentResolution(attachmentID: Int64, resolved: Attachment) throws {
+        try db.execute(
+            """
+            UPDATE attachment SET
+              status = ?, sha256 = ?, stored_rel_path = ?, size = ?, mime = ?,
+              original_name = CASE WHEN ? <> '' THEN ? ELSE original_name END,
+              source_rel_path = CASE WHEN ? <> '' THEN ? ELSE source_rel_path END,
+              width = ?, height = ?, duration_ms = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            [
+                .text(resolved.status),
+                resolved.sha256.map { .text($0) } ?? .null,
+                resolved.storedRelPath.map { .text($0) } ?? .null,
+                .integer(resolved.size), .text(resolved.mime),
+                .text(resolved.originalName), .text(resolved.originalName),
+                .text(resolved.sourceRelPath), .text(resolved.sourceRelPath),
+                resolved.width.map { .integer(Int64($0)) } ?? .null,
+                resolved.height.map { .integer(Int64($0)) } ?? .null,
+                resolved.durationMs.map { .integer(Int64($0)) } ?? .null,
+                .integer(Int64(Date().timeIntervalSince1970)), .integer(attachmentID),
+            ]
+        )
+    }
+}
