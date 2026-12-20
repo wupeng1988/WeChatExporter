@@ -193,7 +193,8 @@ public enum SettingsKey {
     public static let cloudBackupMode = "cloud_backup_mode"        // full | db
     public static let cloudRetentionCount = "cloud_retention_count" // default 7
     public static let cloudTempDir = "cloud_temp_dir"
-    public static let exportPageSizeMB = "export_page_size_mb"      // default 10
+    public static let exportPageSizeMB = "export_page_size_mb"      // legacy
+    public static let exportMessagesPerPage = "export_messages_per_page" // default 100
     public static let dataProtectionEnabled = "data_protection_enabled"
     public static let voiceTranscriptionEnabled = "voice_transcription_enabled"
     public static let imageOCREnabled = "image_ocr_enabled"

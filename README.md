@@ -13,7 +13,7 @@ Sources/
   FigCore/            配置库、账号数据库 schema、SQLite/SQLCipher 封装、CAS 媒体存储、加密迁移、Keychain
   FigWeChatSource/    微信账号定位、密钥捕获（临时副本 / wx-cli）、源库读取（zstd 解压）、媒体解析、wx-cli 封装
   FigSync/            消息解码注册表（XML 类型解析）、增量同步引擎、语音转写/OCR 后处理
-  FigExport/          HTML 分页导出（index + 分片页面）、TXT/JSON 导出
+  FigExport/          HTML 分页导出（index + 按消息条数分片页面，默认每页 100 条，图片自动压缩内嵌）、TXT/JSON 导出
   FigCloud/           流式 ZIP（支持 WinZip AES-256）、备份归档构建、阿里云盘客户端、备份服务（重试/保留/删除队列）
   FigUI/              SwiftUI 界面（会话列表、消息视图、搜索、附件、导出、设置、解锁）
   FigApp/             @main 入口

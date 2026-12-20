@@ -88,16 +88,16 @@ struct SettingsView: View {
 
                 Section("导出") {
                     HStack {
-                        Text("HTML 单页大小上限（MB）")
-                        TextField("10", text: $exportSizeText)
+                        Text("HTML 每页消息条数")
+                        TextField("100", text: $exportSizeText)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 60)
                         Button("应用") {
-                            if let v = Int(exportSizeText) { model.setExportPageSizeMB(v) }
-                            exportSizeText = String(model.exportPageSizeMB)
+                            if let v = Int(exportSizeText) { model.setExportMessagesPerPage(v) }
+                            exportSizeText = String(model.exportMessagesPerPage)
                         }
                     }
-                    Text("默认 10MB，按消息边界切分，单条消息不拆分。")
+                    Text("默认每 100 条消息一页；图片会适度压缩后内嵌，避免单页只有两三条记录就过大。单条消息不拆分。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -267,7 +267,7 @@ struct SettingsView: View {
         }
         .onAppear {
             retentionText = String(model.cloudRetentionCount)
-            exportSizeText = String(model.exportPageSizeMB)
+            exportSizeText = String(model.exportMessagesPerPage)
             remoteRootText = model.cloudRemoteRoot
             tempDirText = model.cloudTempDir
             voiceStatus = VoiceTranscriptionService.locateTool()

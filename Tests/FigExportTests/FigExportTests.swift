@@ -237,3 +237,45 @@ enum JSONSerializationHelper {
         return String(data: data, encoding: .utf8)!
     }
 }
+
+@Test func htmlExportPaginatesByMessageCountAndIncludesEnhancedUI() throws {
+    let dir = try tempDir("fig-export-count")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "分页与样式", lastTimestamp: 1000, sortTimestamp: 1000)
+    let day1: Int64 = 1_765_000_000
+    let day2 = day1 + 86_400
+    for i in 0..<8 {
+        let ts = (i < 4 ? day1 : day2) + Int64(i) * 60
+        try insertMessage(
+            store: store, convID: convID, localID: Int64(i + 1), category: "text",
+            searchText: "消息 \(i)", payloadJSON: JSONSerializationHelper.text("消息 \(i)"),
+            createTime: ts, rawType: 1
+        )
+    }
+    let conv = try #require(try store.conversation(id: convID))
+    let outDir = dir.appendingPathComponent("export")
+    let result = try HTMLExporter(store: store).export(
+        conversations: [conv], to: outDir,
+        options: HTMLExportOptions(messagesPerPage: 3)
+    )
+    #expect(result.pages.count == 3)
+    #expect(result.pages.map(\.messageCount) == [3, 3, 2])
+    #expect(result.totalMessages == 8)
+
+    let page1 = try String(contentsOf: outDir.appendingPathComponent(result.pages[0].relativePath), encoding: .utf8)
+    let page2 = try String(contentsOf: outDir.appendingPathComponent(result.pages[1].relativePath), encoding: .utf8)
+    #expect(page1.contains("class=\"date-divider\""))
+    #expect(page1.contains("id=\"msg-search\""))
+    #expect(page1.contains("id=\"back-to-top\""))
+    #expect(page1.contains("copy-btn"))
+    #expect(page2.contains("class=\"date-divider\""))
+    let index = try String(contentsOf: outDir.appendingPathComponent("index.html"), encoding: .utf8)
+    #expect(index.contains("id=\"index-search\""))
+    #expect(index.contains("page-list"))
+    let js = try String(contentsOf: outDir.appendingPathComponent("assets/app.js"), encoding: .utf8)
+    #expect(js.contains("applyMsgSearch"))
+    #expect(js.contains("ArrowRight"))
+    #expect(js.contains("applyIndexSearch"))
+    #expect(js.contains("fallbackCopy"))
+}

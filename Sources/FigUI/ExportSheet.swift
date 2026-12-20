@@ -7,7 +7,7 @@ struct ExportSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var format: ExportFormat = .html
-    @State private var pageSizeMB: Int = 10
+    @State private var messagesPerPage: Int = 100
     @State private var includeMedia = true
     @State private var outputPath: String = ""
 
@@ -33,11 +33,11 @@ struct ExportSheet: View {
             }
             if format == .html {
                 HStack {
-                    Text("单页大小上限")
-                    TextField("10", value: $pageSizeMB, format: .number)
+                    Text("每页消息条数")
+                    TextField("100", value: $messagesPerPage, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 70)
-                    Text("MB（按消息边界切分，单条消息不拆分）").foregroundStyle(.secondary)
+                    Text("条（按消息条数分页，单条消息不拆分）").foregroundStyle(.secondary)
                 }
                 .font(.callout)
                 Toggle("包含媒体与文件（图片内嵌、文件复制后超链接下载）", isOn: $includeMedia)
@@ -61,7 +61,7 @@ struct ExportSheet: View {
                 Button("取消") { dismiss() }
                 Button {
                     let url = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath, isDirectory: true)
-                    model.exportSelected(format: format, pageSizeMB: pageSizeMB, outputDirectory: url, includeMedia: includeMedia)
+                    model.exportSelected(format: format, messagesPerPage: messagesPerPage, outputDirectory: url, includeMedia: includeMedia)
                     dismiss()
                 } label: {
                     Label("开始导出", systemImage: "square.and.arrow.up")
@@ -74,7 +74,7 @@ struct ExportSheet: View {
         .padding(20)
         .frame(width: 520)
         .onAppear {
-            pageSizeMB = model.exportPageSizeMB
+            messagesPerPage = model.exportMessagesPerPage
             if outputPath.isEmpty {
                 let f = DateFormatter()
                 f.dateFormat = "yyyyMMdd-HHmmss"

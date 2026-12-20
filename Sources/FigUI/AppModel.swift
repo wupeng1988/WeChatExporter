@@ -82,6 +82,7 @@ public final class AppModel: ObservableObject {
     @Published public var cloudRemoteRoot = ConfigStore.defaultRemoteRoot
     @Published public var cloudTempDir = ""
     @Published public var exportPageSizeMB = 10
+    @Published public var exportMessagesPerPage = 100
     @Published public var dataProtectionEnabled = false
     @Published public var voiceTranscriptionEnabled = true
     @Published public var imageOCREnabled = true
@@ -303,6 +304,7 @@ public final class AppModel: ObservableObject {
         cloudRemoteRoot = config.string(for: SettingsKey.cloudRemoteRoot).flatMap { $0.isEmpty ? nil : $0 } ?? ConfigStore.defaultRemoteRoot
         cloudTempDir = config.string(for: SettingsKey.cloudTempDir) ?? ""
         exportPageSizeMB = max(1, config.int(for: SettingsKey.exportPageSizeMB, default: 10))
+        exportMessagesPerPage = max(1, config.int(for: SettingsKey.exportMessagesPerPage, default: 100))
         dataProtectionEnabled = config.bool(for: SettingsKey.dataProtectionEnabled, default: false)
         voiceTranscriptionEnabled = config.bool(for: SettingsKey.voiceTranscriptionEnabled, default: true)
         imageOCREnabled = config.bool(for: SettingsKey.imageOCREnabled, default: true)
@@ -784,7 +786,7 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Export
 
-    public func exportSelected(format: ExportFormat, pageSizeMB: Int, outputDirectory: URL, includeMedia: Bool) {
+    public func exportSelected(format: ExportFormat, messagesPerPage: Int, outputDirectory: URL, includeMedia: Bool) {
         guard !isBusy else { return }
         guard let config, !selectedAccountID.isEmpty else { return }
         var ids = selectedConversationIDs
@@ -797,7 +799,7 @@ public final class AppModel: ObservableObject {
         let accountDir = FigPaths.accountDirectory(root: root, accountID: selectedAccountID)
         let pwd: String? = sessionPasswords[selectedAccountID]
         let accountID = selectedAccountID
-        let pageBytes = max(1, pageSizeMB) * 1024 * 1024
+        let messagesPerPage = max(1, messagesPerPage)
 
         isBusy = true
         busyMessage = "正在导出…"
@@ -813,7 +815,7 @@ public final class AppModel: ObservableObject {
                     let result = try HTMLExporter(store: archive).export(
                         conversations: convs,
                         to: outputDirectory,
-                        options: HTMLExportOptions(pageSizeLimitBytes: pageBytes, embedImages: includeMedia, includeMedia: includeMedia),
+                        options: HTMLExportOptions(messagesPerPage: messagesPerPage, embedImages: includeMedia, includeMedia: includeMedia),
                         progress: { processed, total, label in
                             Task { @MainActor [weak self] in
                                 self?.busyMessage = "正在导出：\(processed)/\(max(total, 1)) · \(label)"
@@ -1112,6 +1114,12 @@ public final class AppModel: ObservableObject {
         let v = max(1, value)
         exportPageSizeMB = v
         try? config?.setInt(v, for: SettingsKey.exportPageSizeMB)
+    }
+
+    public func setExportMessagesPerPage(_ value: Int) {
+        let v = max(1, value)
+        exportMessagesPerPage = v
+        try? config?.setInt(v, for: SettingsKey.exportMessagesPerPage)
     }
 
     public func setVoiceTranscriptionEnabled(_ value: Bool) {
