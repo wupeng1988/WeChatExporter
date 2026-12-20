@@ -253,3 +253,54 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     #expect(Set(ids).count == 5)
     #expect(try store.attachments(conversationID: convID, kind: "file", limit: 10, offset: 0).count == 5)
 }
+
+@Test func attachmentSearchAndOrphanCleanup() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    let validData = Data("valid".utf8)
+    let stored = try store.media.storeData(validData, ext: "txt")
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, serverID: "1", sortSeq: 1000, createTime: 1000, rawType: 49, contentHash: "h1")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    let att = Attachment(kind: "file", sha256: stored.sha256, storedRelPath: stored.relativePath, size: stored.size, originalName: "季度报告.pdf", status: "present", transcription: "", extraJSON: "{}")
+    _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "file", typeBase: 49, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "季度报告", attachments: [att]))
+    #expect(try store.attachments(conversationID: convID, search: "季度").count == 1)
+    #expect(try store.attachmentsCount(conversationID: convID, search: "季度") == 1)
+    #expect(try store.attachments(conversationID: convID, search: "不存在").isEmpty)
+
+    // 创建一个孤儿媒体文件，清理时仅删除它
+    let orphanDir = store.media.mediaDirectory.appendingPathComponent("zz")
+    try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+    let orphan = orphanDir.appendingPathComponent("orphan.bin")
+    try Data(repeating: 0x55, count: 123).write(to: orphan)
+    let result = try store.cleanupOrphanMedia()
+    #expect(result.removedFiles == 1)
+    #expect(result.removedBytes == 123)
+    #expect(!FileManager.default.fileExists(atPath: orphan.path))
+    #expect(FileManager.default.fileExists(atPath: store.media.url(for: stored.relativePath).path))
+}
+
+@Test func searchCategoryFilterAndEncryptedRekey() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let accountDir = dir.appendingPathComponent("acct")
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "oldpass")
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    for (i, cat) in ["text", "image"].enumerated() {
+        let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: Int64(i + 1), serverID: String(i + 1), sortSeq: Int64((i + 1) * 1000), createTime: Int64(1000 + i), rawType: 1, contentHash: "h\(i)")
+        let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+        _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: cat, typeBase: 1, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "共同关键词"))
+    }
+    #expect(try store.search(query: "共同关键词").count == 2)
+    #expect(try store.search(query: "共同关键词", category: "image").count == 1)
+    #expect(try store.search(query: "共同关键词", category: "text").count == 1)
+    store.db.close()
+
+    let dbURL = FigPaths.databaseURL(accountDirectory: accountDir)
+    try AccountEncryption.rekeyDatabase(at: dbURL, oldPassword: "oldpass", newPassword: "newpass")
+    #expect(throws: Error.self) { _ = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "oldpass") }
+    let reopened = try ArchiveStore(accountID: "acct", accountDirectory: accountDir, password: "newpass")
+    #expect(try reopened.totalMessageCount() == 2)
+    reopened.db.close()
+}

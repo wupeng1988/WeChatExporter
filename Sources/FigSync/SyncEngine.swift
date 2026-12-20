@@ -7,17 +7,20 @@ public struct SyncOptions: Sendable {
     public var rescanOverlapSeconds: Int64
     public var resolveMedia: Bool
     public var batchSize: Int
+    public var forceAttachmentRetry: Bool
 
     public init(
         includeOfficialAccounts: Bool = false,
         rescanOverlapSeconds: Int64 = 24 * 3600,
         resolveMedia: Bool = true,
-        batchSize: Int = 200
+        batchSize: Int = 200,
+        forceAttachmentRetry: Bool = false
     ) {
         self.includeOfficialAccounts = includeOfficialAccounts
         self.rescanOverlapSeconds = rescanOverlapSeconds
         self.resolveMedia = resolveMedia
         self.batchSize = batchSize
+        self.forceAttachmentRetry = forceAttachmentRetry
     }
 }
 
@@ -260,13 +263,15 @@ public final class SyncEngine {
                 }
             }
 
+            // 媒体索引在本轮重新解析/重试前统一刷新一次
+            if options.resolveMedia { mediaResolver.refreshIndexes() }
             // 解析器升级后，按当前规则从 source_message 原始内容重新解析旧消息
             let reparsed = try reparseOutdatedMessages(options: options, log: log, progress: progress, isCancelled: isCancelled)
             report.messagesReparsed = reparsed
 
             // 重试此前缺失/失败的附件：微信可能在其后重新下载了文件/图片
             if options.resolveMedia {
-                let retry = try retryPendingAttachments(isCancelled: isCancelled, log: log, progress: progress)
+                let retry = try retryPendingAttachments(isCancelled: isCancelled, log: log, progress: progress, force: options.forceAttachmentRetry)
                 report.attachmentsRetried = retry.retried
                 report.attachmentsRecovered = retry.recovered
             }
@@ -315,7 +320,6 @@ public final class SyncEngine {
         guard !rows.isEmpty else { return 0 }
         log("发现 \(rows.count) 条旧版本解析的消息，正在按当前规则重新解析…")
         progress(SyncProgress(phase: "reparse", message: "正在重新解析旧消息（\(rows.count) 条）…"))
-        if options.resolveMedia { mediaResolver.refreshIndexes() }
         let decoder = MessageDecoder(selfUsername: selfUsername)
         var count = 0
         for row in rows {
@@ -357,7 +361,8 @@ public final class SyncEngine {
     private func retryPendingAttachments(
         isCancelled: () -> Bool,
         log: (String) -> Void,
-        progress: (SyncProgress) -> Void
+        progress: (SyncProgress) -> Void,
+        force: Bool
     ) throws -> (retried: Int, recovered: Int) {
         let missing = try store.pendingAttachments()
         // 校验已标记 present 的图片：文件不存在或不是有效图片（如历史错误写入的非图片数据）则重新解析
@@ -375,11 +380,17 @@ public final class SyncEngine {
                 if let id = item.attachment.id { corruptAttachmentIDs.insert(id) }
             }
         }
-        let pending = missing + invalidPresent
+        let backoffIDs = force ? [] : ((try? store.backoffAttachmentIDs()) ?? [])
+        let filteredMissing = missing.filter { item in
+            guard let id = item.attachment.id else { return false }
+            // 已有缩略图的记录继续尝试寻找完整图（MediaResolver 会跳过重复解码缩略图）
+            if item.attachment.status == "thumb" { return true }
+            return !backoffIDs.contains(id)
+        }
+        let pending = filteredMissing + invalidPresent
         guard !pending.isEmpty else { return (0, 0) }
         log("发现 \(missing.count) 个缺失/失败附件、\(invalidPresent.count) 个损坏图片，正在重试解析…")
         progress(SyncProgress(phase: "retry", message: "正在重试缺失/损坏附件（\(pending.count) 个）…"))
-        mediaResolver.refreshIndexes()
         var retried = 0
         var recovered = 0
         for item in pending {
@@ -401,8 +412,15 @@ public final class SyncEngine {
             if first.status != "present" && item.attachment.status == "present" {
                 first.status = "missing"
             }
-            if first.status != item.attachment.status || first.storedRelPath != item.attachment.storedRelPath || first.sha256 != item.attachment.sha256 {
+            // 保持已有有效缩略图（status/path 未变化）不覆盖更新
+            let unchanged = (first.status == item.attachment.status && first.storedRelPath == item.attachment.storedRelPath && first.sha256 == item.attachment.sha256)
+            if !unchanged {
                 try store.updateAttachmentResolution(attachmentID: attachmentID, resolved: first)
+            }
+            if first.status == "present" || first.status == "thumb" {
+                try? store.clearAttachmentRetry(attachmentID: attachmentID)
+            } else {
+                try? store.recordAttachmentRetryFailure(attachmentID: attachmentID, error: first.status)
             }
         }
         log("附件重试完成：恢复 \(recovered) / 重试 \(retried)")

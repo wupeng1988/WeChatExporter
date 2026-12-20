@@ -34,6 +34,22 @@ public enum FigFormat {
         return shortTimeFormatter.string(from: date)
     }
 
+    private static let dayLabelFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日 EEEE"
+        return f
+    }()
+
+    public static func dayLabel(_ ts: Int64) -> String {
+        guard ts > 0 else { return "" }
+        return dayLabelFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+
+    public static func isSameDay(_ a: Int64, _ b: Int64) -> Bool {
+        Calendar.current.isDate(Date(timeIntervalSince1970: TimeInterval(a)), inSameDayAs: Date(timeIntervalSince1970: TimeInterval(b)))
+    }
+
     public static func bytes(_ value: Int64) -> String {
         if value < 1024 { return "\(value) B" }
         let kb = Double(value) / 1024

@@ -9,6 +9,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var newPassword = ""
     @State private var confirmPassword = ""
+    @State private var changePassword = ""
+    @State private var changeConfirm = ""
     @State private var retentionText = "7"
     @State private var exportSizeText = "10"
     @State private var remoteRootText = ConfigStore.defaultRemoteRoot
@@ -39,6 +41,11 @@ struct SettingsView: View {
                             model.setStorageRoot(model.paths.defaultDataRoot)
                         }
                     }
+                    if !model.storageFreeText.isEmpty {
+                        Text("磁盘空间：\(model.storageFreeText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Text("修改存储位置后，需要重新同步到新位置（已有归档不会自动迁移）。外置硬盘未连接时可在本页改回本机位置。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -65,6 +72,18 @@ struct SettingsView: View {
                         get: { model.imageOCREnabled },
                         set: { model.setImageOCREnabled($0) }
                     ))
+                    HStack {
+                        Button {
+                            model.retryMissingAttachments()
+                        } label: {
+                            Label("立即重试缺失/失败附件", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .disabled(model.isBusy || model.isBackingUp)
+                        Text("每次同步会自动重试；多次失败后进入短暂退避窗口（此按钮强制立即重试）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("导出") {
@@ -87,8 +106,22 @@ struct SettingsView: View {
                     if model.dataProtectionEnabled {
                         Text("当前已开启数据库密码保护。")
                             .foregroundStyle(.secondary)
-                        Button("关闭密码保护") {
-                            model.disablePassword()
+                        SecureField("新密码（至少 4 位）", text: $changePassword)
+                        SecureField("确认新密码", text: $changeConfirm)
+                        HStack {
+                            Button("修改密码") {
+                                guard changePassword == changeConfirm else {
+                                    model.presentError("两次输入的新密码不一致。")
+                                    return
+                                }
+                                model.changePassword(changePassword)
+                                changePassword = ""
+                                changeConfirm = ""
+                            }
+                            .disabled(changePassword.isEmpty)
+                            Button("关闭密码保护") {
+                                model.disablePassword()
+                            }
                         }
                     } else {
                         SecureField("新密码（至少 4 位）", text: $newPassword)
@@ -200,12 +233,37 @@ struct SettingsView: View {
                     }
                     }
                 }
+                Section("账号与诊断") {
+                    HStack {
+                        Button {
+                            model.refreshAccounts()
+                            model.cloudRecords = model.config?.cloudBackupRecords() ?? []
+                        } label: {
+                            Label("刷新账号列表", systemImage: "arrow.clockwise")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        Button {
+                            model.runDiagnostics()
+                        } label: {
+                            Label("运行诊断", systemImage: "stethoscope")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        Button("引导页") {
+                            dismiss()
+                            model.showOnboarding = true
+                        }
+                        Button("清理未引用媒体") { model.cleanupOrphanMedia() }
+                    }
+                }
             }
             .formStyle(.grouped)
         }
         .frame(width: 640, height: 640)
         .sheet(isPresented: $model.showAliyunLogin) {
             AliyunLoginSheet().environmentObject(model)
+        }
+        .sheet(isPresented: $model.showDiagnostics) {
+            DiagnosticsView().environmentObject(model)
         }
         .onAppear {
             retentionText = String(model.cloudRetentionCount)

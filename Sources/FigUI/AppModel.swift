@@ -7,6 +7,13 @@ import FigExport
 import FigSync
 import FigWeChatSource
 
+private final class SyncCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func cancel() { lock.lock(); value = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     public let paths = FigPaths()
@@ -36,11 +43,14 @@ public final class AppModel: ObservableObject {
     // 搜索
     @Published public var searchQuery = ""
     @Published public var searchInCurrentConversation = false
+    @Published public var searchCategory = "all"
+    @Published public var highlightedMessageID: Int64?
     @Published public var searchResults: [ArchiveStore.SearchHit] = []
     @Published public var showSearchResults = false
 
     // 任务状态
     @Published public var isBusy = false
+    @Published public var isSyncing = false
     @Published public var busyMessage = ""
     @Published public var syncProgress: SyncProgress?
     @Published public var logLines: [String] = []
@@ -51,6 +61,9 @@ public final class AppModel: ObservableObject {
     // 弹窗
     @Published public var alertMessage = ""
     @Published public var showAlert = false
+    @Published public var previewImage: NSImage?
+    @Published public var previewTitle = "图片预览"
+    @Published public var showImagePreview = false
 
     // 设置镜像
     @Published public var syncOfficialAccounts = false
@@ -63,6 +76,7 @@ public final class AppModel: ObservableObject {
     @Published public var aliyunLoginStatus = ""
     private var aliyunLoginSession: AliyunQRLoginSession?
     private var aliyunCheckInFlight = false
+    private var syncCancelToken: SyncCancelToken?
     @Published public var cloudBackupMode: BackupMode = .full
     @Published public var cloudRetentionCount = 7
     @Published public var cloudRemoteRoot = ConfigStore.defaultRemoteRoot
@@ -72,6 +86,10 @@ public final class AppModel: ObservableObject {
     @Published public var voiceTranscriptionEnabled = true
     @Published public var imageOCREnabled = true
     @Published public var storageRootPath = ""
+    @Published public var showOnboarding = false
+    @Published public var diagnosticsText = ""
+    @Published public var showDiagnostics = false
+    @Published public var storageFreeText = ""
 
     public func isOfficialAccount(_ c: Conversation) -> Bool {
         c.kind == "official" || c.username.hasPrefix("gh_")
@@ -160,6 +178,116 @@ public final class AppModel: ObservableObject {
         }
         if !selectedAccountID.isEmpty {
             openSelectedAccount()
+        }
+        updateStorageInfo()
+        if let config, !config.bool(for: SettingsKey.onboardingCompleted, default: false) {
+            showOnboarding = true
+        }
+    }
+
+    public func completeOnboarding() {
+        try? config?.setBool(true, for: SettingsKey.onboardingCompleted)
+        showOnboarding = false
+    }
+
+    public func updateStorageInfo() {
+        guard let config else { return }
+        let root = config.storageRoot
+        let url = root.path.isEmpty ? URL(fileURLWithPath: "/") : root
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path),
+           let free = attrs[.systemFreeSize] as? NSNumber,
+           let total = attrs[.systemSize] as? NSNumber {
+            storageFreeText = "可用 \(FigFormat.bytes(free.int64Value)) / 总计 \(FigFormat.bytes(total.int64Value))"
+        } else {
+            storageFreeText = ""
+        }
+    }
+
+    public func runDiagnostics() {
+        let paths = self.paths
+        let accountID = self.selectedAccountID
+        let storageRoot = config?.storageRoot ?? paths.defaultDataRoot
+        let wx = wxCli
+        let hasStore = store != nil
+        let storeDB = store?.db
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var lines: [String] = []
+            lines.append("fig 诊断报告 \(FigFormat.time(Int64(Date().timeIntervalSince1970)))")
+            lines.append("")
+            let fm = FileManager.default
+            let wechatRoot = WeChatAccountLocator.weChatFilesRoot()
+            lines.append("[微信数据]")
+            lines.append("目录：\(wechatRoot.path)")
+            lines.append(fm.fileExists(atPath: wechatRoot.path) ? "状态：存在" : "状态：未找到")
+            let accounts = WeChatAccountLocator.locateAccounts()
+            lines.append("发现账号：\(accounts.count) 个" + (accounts.isEmpty ? "" : "（" + accounts.map(\.accountID).joined(separator: ", ") + "）"))
+            lines.append("")
+            lines.append("[当前账号/存储]")
+            lines.append("账号：\(accountID.isEmpty ? "未选择" : accountID)")
+            let accountDir = FigPaths.accountDirectory(root: storageRoot, accountID: accountID.isEmpty ? "_" : accountID)
+            lines.append("数据目录：\(accountDir.path)")
+            let dbURL = FigPaths.databaseURL(accountDirectory: accountDir)
+            lines.append("fig.db：" + (fm.fileExists(atPath: dbURL.path) ? (AccountEncryption.isEncrypted(databaseURL: dbURL) ? "存在（已加密）" : "存在（明文）") : "不存在（尚未同步）"))
+            if let attrs = try? fm.attributesOfFileSystem(forPath: storageRoot.path),
+               let free = attrs[.systemFreeSize] as? NSNumber, let total = attrs[.systemSize] as? NSNumber {
+                lines.append("磁盘：可用 \(FigFormat.bytes(free.int64Value)) / 总计 \(FigFormat.bytes(total.int64Value))")
+            }
+            lines.append("")
+            lines.append("[运行工具]")
+            if let wx {
+                lines.append("wx-cli：\(wx.executable.path)")
+                let status = wx.status()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "无输出"
+                lines.append("wx-cli status：" + status.replacingOccurrences(of: "\n", with: " | "))
+            } else {
+                lines.append("wx-cli：未找到")
+            }
+            let bundledFF = Bundle.main.resourceURL?.appendingPathComponent("ffmpeg").path
+            if let bundledFF, fm.isExecutableFile(atPath: bundledFF) {
+                lines.append("ffmpeg（内置）：\(bundledFF)")
+            } else if let ff = ProcessRunner.augmentedEnvironment()["FFMPEG_PATH"], !ff.isEmpty {
+                lines.append("ffmpeg（系统）：\(ff)")
+            } else {
+                lines.append("ffmpeg：未找到")
+            }
+            let whisper = VoiceTranscriptionService.locateTool()
+            lines.append("语音转文字：\(whisper.ready ? "就绪" : "未配置") · \(whisper.detail)")
+            lines.append("阿里云盘 helper：\(AliyunDriveClient.locateDefault() == nil ? "未就绪（需 Python + aligo）" : "就绪")")
+            lines.append("")
+            lines.append("[数据库]")
+            if hasStore, let storeDB {
+                if let row = try? storeDB.queryOne("PRAGMA quick_check") {
+                    lines.append("quick_check：\(row.stringValue(0))")
+                }
+                if let conv = try? storeDB.queryOne("SELECT COUNT(*) FROM conversation")?.int64(0) {
+                    lines.append("会话数：\(conv)")
+                }
+                if let msgs = try? storeDB.queryOne("SELECT COUNT(*) FROM message")?.int64(0) {
+                    lines.append("消息数：\(msgs)")
+                }
+                if let missing = try? storeDB.queryOne("SELECT COUNT(*) FROM attachment WHERE status='missing'")?.int64(0) {
+                    lines.append("缺失附件：\(missing)")
+                }
+            } else {
+                lines.append("数据库尚未打开（未解锁或不可用）")
+            }
+            let report = lines.joined(separator: "\n")
+            await MainActor.run { [weak self] in
+                self?.diagnosticsText = report
+                self?.showDiagnostics = true
+            }
+        }
+    }
+
+    public func flushCloudDeleteQueueIfPossible() {
+        guard aliyunBackupEnabled, let cloud = AliyunDriveClient.locateDefault() else { return }
+        let paths = self.paths
+        Task.detached(priority: .utility) {
+            guard let bgConfig = try? ConfigStore(paths: paths) else { return }
+            defer { bgConfig.db.close() }
+            let service = BackupService(config: bgConfig)
+            for account in bgConfig.accounts() {
+                _ = service.flushDeleteQueue(accountID: account.accountID, cloud: cloud)
+            }
         }
     }
 
@@ -492,7 +620,8 @@ public final class AppModel: ObservableObject {
         }
         do {
             let scope = searchInCurrentConversation ? selectedConversationID : nil
-            searchResults = try store.search(query: q, conversationID: scope, limit: 200)
+            let category = searchCategory == "all" ? nil : searchCategory
+            searchResults = try store.search(query: q, conversationID: scope, category: category, limit: 200)
             showSearchResults = true
         } catch {
             presentError("搜索失败：\(error.localizedDescription)")
@@ -505,6 +634,11 @@ public final class AppModel: ObservableObject {
         showSearchResults = false
         if let conv = conversations.first(where: { $0.id == hit.conversationID }) {
             showingOfficialGroup = isOfficialAccount(conv)
+        }
+        highlightedMessageID = hit.messageID
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if self?.highlightedMessageID == hit.messageID { self?.highlightedMessageID = nil }
         }
         do {
             if let target = try store.message(id: hit.messageID) {
@@ -525,7 +659,7 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Sync
 
-    public func syncCurrentAccount() {
+    public func syncCurrentAccount(forceAttachmentRetry: Bool = false) {
         guard !isBusy, !isBackingUp else { return }
         guard let config, !selectedAccountID.isEmpty else {
             presentError("请先选择或发现微信账号。")
@@ -553,6 +687,9 @@ public final class AppModel: ObservableObject {
         let ocrEnabled = imageOCREnabled
 
         isBusy = true
+        isSyncing = true
+        let cancelToken = SyncCancelToken()
+        syncCancelToken = cancelToken
         busyMessage = "准备同步…"
         syncProgress = SyncProgress(phase: "prepare", message: "准备同步…")
         appendLog("===== 开始同步账号 \(accountID) =====")
@@ -573,8 +710,9 @@ public final class AppModel: ObservableObject {
                 let engine = try SyncEngine(account: wechatAccount, archiveDirectory: accountDir, sourceRoot: sourceRoot, wxCli: wx, password: dbPassword)
                 defer { engine.store.db.close() }
                 let report = try engine.sync(
-                    options: SyncOptions(includeOfficialAccounts: includeOfficial, rescanOverlapSeconds: overlap, resolveMedia: true),
-                    log: log, progress: progress
+                    options: SyncOptions(includeOfficialAccounts: includeOfficial, rescanOverlapSeconds: overlap, resolveMedia: true, forceAttachmentRetry: forceAttachmentRetry),
+                    log: log, progress: progress,
+                    isCancelled: { cancelToken.isCancelled }
                 )
                 if voiceEnabled || ocrEnabled {
                     progress(SyncProgress(phase: "post", message: "正在处理语音转写与图片 OCR…"))
@@ -586,6 +724,8 @@ public final class AppModel: ObservableObject {
                     self.appendLog("同步完成：会话 \(report.conversationsSynced)/\(report.conversationsTotal)，消息 \(report.messagesSeen)，新增 \(report.messagesInserted)，更新 \(report.messagesUpdated)，附件 \(report.attachmentsStored)，缺失 \(report.attachmentsMissing)")
                     try? self.config?.touchAccountSync(accountID)
                     self.isBusy = false
+                    self.isSyncing = false
+                    self.syncCancelToken = nil
                     self.busyMessage = ""
                     self.syncProgress = nil
                     self.refreshAccounts()
@@ -594,17 +734,43 @@ public final class AppModel: ObservableObject {
                         self.runCloudBackup(accountIDs: [accountID], automatic: true)
                     }
                 }
+            } catch let figError as FigError where figError == .cancelled {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.appendLog("同步已取消（已完成的部分已保存）")
+                    self.isBusy = false
+                    self.isSyncing = false
+                    self.syncCancelToken = nil
+                    self.busyMessage = ""
+                    self.syncProgress = nil
+                    self.refreshAccounts()
+                    self.openSelectedAccount()
+                }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.appendLog("同步失败：\(error.localizedDescription)")
                     self.isBusy = false
+                    self.isSyncing = false
+                    self.syncCancelToken = nil
                     self.busyMessage = ""
                     self.syncProgress = nil
                     self.presentError("同步失败：\(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    public func cancelSync() {
+        guard isSyncing else { return }
+        syncCancelToken?.cancel()
+        busyMessage = "正在取消同步…"
+        appendLog("正在取消同步…")
+    }
+
+    public func retryMissingAttachments() {
+        guard !isBusy, !isBackingUp else { return }
+        syncCurrentAccount(forceAttachmentRetry: true)
     }
 
     public func appendLog(_ line: String) {
@@ -647,7 +813,12 @@ public final class AppModel: ObservableObject {
                     let result = try HTMLExporter(store: archive).export(
                         conversations: convs,
                         to: outputDirectory,
-                        options: HTMLExportOptions(pageSizeLimitBytes: pageBytes, embedImages: includeMedia, includeMedia: includeMedia)
+                        options: HTMLExportOptions(pageSizeLimitBytes: pageBytes, embedImages: includeMedia, includeMedia: includeMedia),
+                        progress: { processed, total, label in
+                            Task { @MainActor [weak self] in
+                                self?.busyMessage = "正在导出：\(processed)/\(max(total, 1)) · \(label)"
+                            }
+                        }
                     )
                     summary = "已导出 \(convs.count) 个会话，共 \(result.totalMessages) 条消息，\(result.pages.count) 个 HTML 页面。\n索引文件：\(outputDirectory.appendingPathComponent("index.html").path)"
                     if !result.warnings.isEmpty { summary += "\n提示：\(result.warnings.prefix(3).joined(separator: "；"))" }
@@ -804,9 +975,11 @@ public final class AppModel: ObservableObject {
     }
 
     public func onSettingsAppeared() {
+        updateStorageInfo()
         if aliyunBackupEnabled && !aliyunTokenValid && !showAliyunLogin {
             checkAliyunTokenAndPrompt()
         }
+        flushCloudDeleteQueueIfPossible()
     }
 
     /// 检查 token 是否存在且有效；无效时直接弹出二维码登录界面。
@@ -957,6 +1130,7 @@ public final class AppModel: ObservableObject {
         store = nil
         try? config.setString(url.path, for: SettingsKey.storageRoot)
         storageRootPath = url.path
+        updateStorageInfo()
         selectedConversationID = nil
         selectedConversationIDs = []
         messages = []
@@ -1065,6 +1239,51 @@ public final class AppModel: ObservableObject {
         return username
     }
 
+    public func cleanupOrphanMedia() {
+        guard let store else {
+            presentError("当前账号数据尚未打开。")
+            return
+        }
+        do {
+            let result = try store.cleanupOrphanMedia()
+            let msg = "清理完成：删除 \(result.removedFiles) 个未引用媒体文件，释放 \(FigFormat.bytes(result.removedBytes))。"
+            appendLog(msg)
+            alertMessage = msg
+            showAlert = true
+        } catch {
+            presentError("清理媒体失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func changePassword(_ newPassword: String) {
+        guard let config, !selectedAccountID.isEmpty, let accountDir = currentAccountDirectory else { return }
+        guard newPassword.count >= 4 else {
+            presentError("新密码至少需要 4 位。")
+            return
+        }
+        guard let oldPassword = sessionPasswords[selectedAccountID], !oldPassword.isEmpty else {
+            presentError("请先解锁账号后再修改密码。")
+            return
+        }
+        store?.db.close()
+        store = nil
+        let dbURL = FigPaths.databaseURL(accountDirectory: accountDir)
+        do {
+            try AccountEncryption.rekeyDatabase(at: dbURL, oldPassword: oldPassword, newPassword: newPassword)
+            sessionPasswords[selectedAccountID] = newPassword
+            try config.setBool(true, for: SettingsKey.dataProtectionEnabled)
+            dataProtectionEnabled = true
+            let archive = try ArchiveStore(accountID: selectedAccountID, accountDirectory: accountDir, password: newPassword)
+            store = archive
+            loadConversations()
+            alertMessage = "数据库密码已修改。"
+            showAlert = true
+        } catch {
+            presentError("修改密码失败：\(error.localizedDescription)")
+            openSelectedAccount()
+        }
+    }
+
     public func presentError(_ message: String) {
         alertMessage = message
         showAlert = true
@@ -1072,6 +1291,13 @@ public final class AppModel: ObservableObject {
 
     public func openURLInFinder(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public func showImagePreview(url: URL, title: String = "图片预览") {
+        guard let image = NSImage(contentsOf: url) else { return }
+        previewImage = image
+        previewTitle = title
+        showImagePreview = true
     }
 
     public func openFile(_ url: URL) {

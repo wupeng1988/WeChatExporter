@@ -904,3 +904,37 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     #expect(try Data(contentsOf: reopened.media.url(for: try #require(att.storedRelPath))) == imgData)
     #expect(try reopened.db.queryOne("SELECT parser_version FROM message WHERE id = ?", [.integer(msgID)])?.int64(0) == Int64(ParserVersion.current))
 }
+
+@Test func attachmentRetryBackoffAndForceRetry() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let md5 = "cccccccccccccccccccccccccccccccc"
+    let xml = "<msg><img md5=\"\(md5)\" length=\"16\" cdnthumblength=\"8\"/></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: 1000, content: xml)
+    _ = try fixture.sync() // 缺失，retry 尝试失败记录 attempts=1
+    _ = try fixture.sync()
+    _ = try fixture.sync()
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let attID = try #require(try store.attachments(messageID: msgID).first?.id)
+    #expect(try store.backoffAttachmentIDs(minAttempts: 3).contains(attID))
+    store.db.close()
+
+    // 文件出现，但在退避窗口内普通同步不重试
+    let fakeCli = try makeFakeWxCli(in: fixture.root)
+    let convHash = Insecure.MD5.hash(data: Data(friend.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-03/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    try Data(repeating: 0x43, count: 47).write(to: imgDir.appendingPathComponent("full.dat"))
+    let normal = try fixture.sync(wxCli: fakeCli)
+    #expect(normal.attachmentsRecovered == 0)
+    let forced = try fixture.sync(options: SyncOptions(includeOfficialAccounts: false, rescanOverlapSeconds: 0, resolveMedia: true, forceAttachmentRetry: true), wxCli: fakeCli)
+    #expect(forced.attachmentsRecovered >= 1)
+    let reopened = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { reopened.db.close() }
+    #expect(try reopened.attachments(messageID: msgID).first?.status == "present")
+}

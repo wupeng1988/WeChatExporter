@@ -48,6 +48,7 @@ struct AttachmentBrowserView: View {
     @State private var scopeCurrent = false
     @State private var kindFilter = "all"
     @State private var showThumbnails = false
+    @State private var searchText = ""
     @State private var items: [AttachmentWithContext] = []
     @State private var totalCount = 0
     @State private var hasMore = false
@@ -55,6 +56,8 @@ struct AttachmentBrowserView: View {
     @State private var errorText = ""
     @State private var previewImage: NSImage?
     @State private var previewTitle = ""
+    @State private var previewEntries: [(url: URL, title: String)] = []
+    @State private var previewIndex = 0
     @State private var showImagePreview = false
 
     private let pageSize = 60
@@ -82,6 +85,15 @@ struct AttachmentBrowserView: View {
                 .frame(width: 150)
                 .onChange(of: kindFilter) { _, _ in reload() }
                 Button("关闭") { dismiss() }
+            }
+            HStack(spacing: 8) {
+                TextField("搜索附件（文件名 / 语音转写 / 会话名）…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { reload() }
+                Button("搜索") { reload() }
+                if !searchText.isEmpty {
+                    Button("清除") { searchText = ""; reload() }
+                }
             }
             if !errorText.isEmpty {
                 Text(errorText).foregroundStyle(.red).font(.caption)
@@ -117,13 +129,28 @@ struct AttachmentBrowserView: View {
         }
         .padding(16)
         .frame(width: 800, height: 580)
-        .onAppear { reload() }
+        .onAppear {
+            showThumbnails = UserDefaults.standard.bool(forKey: SettingsKey.attachmentShowThumbnails)
+            reload()
+        }
+        .onChange(of: showThumbnails) { _, newValue in
+            UserDefaults.standard.set(newValue, forKey: SettingsKey.attachmentShowThumbnails)
+        }
         .onDisappear { audioPlayer.stop() }
         .sheet(isPresented: $showImagePreview) {
             VStack(spacing: 12) {
                 HStack {
                     Text(previewTitle).font(.headline).lineLimit(1)
+                    if previewEntries.count > 1 {
+                        Text("\(previewIndex + 1) / \(previewEntries.count)").font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
+                    if previewEntries.count > 1 {
+                        Button("上一张") { stepPreview(-1) }
+                            .disabled(previewIndex <= 0)
+                        Button("下一张") { stepPreview(1) }
+                            .disabled(previewIndex >= previewEntries.count - 1)
+                    }
                     Button("关闭") { showImagePreview = false }
                 }
                 if let image = previewImage {
@@ -227,10 +254,34 @@ struct AttachmentBrowserView: View {
     }
 
     private func showPreview(url: URL, title: String) {
-        guard let image = NSImage(contentsOf: url) else { return }
-        previewImage = image
-        previewTitle = title
+        var entries: [(url: URL, title: String)] = []
+        for item in items {
+            let att = item.attachment
+            guard (att.kind == "image" || att.kind == "sticker"),
+                  (att.status == "present" || att.status == "thumb"),
+                  let rel = att.storedRelPath,
+                  let u = model.store?.media.url(for: rel) else { continue }
+            entries.append((u, self.title(for: att)))
+        }
+        if entries.isEmpty { entries = [(url, title)] }
+        previewEntries = entries
+        previewIndex = entries.firstIndex(where: { $0.url.path == url.path }) ?? 0
+        loadPreview(at: previewIndex)
         showImagePreview = true
+    }
+
+    private func stepPreview(_ delta: Int) {
+        let next = previewIndex + delta
+        guard next >= 0, next < previewEntries.count else { return }
+        previewIndex = next
+        loadPreview(at: next)
+    }
+
+    private func loadPreview(at index: Int) {
+        guard index >= 0, index < previewEntries.count else { return }
+        let entry = previewEntries[index]
+        previewTitle = entry.title
+        previewImage = NSImage(contentsOf: entry.url)
     }
 
     private func reload() {
@@ -248,11 +299,12 @@ struct AttachmentBrowserView: View {
         let offset = items.count
         let convID = scopeCurrent ? model.selectedConversationID : nil
         let kind = kindFilter == "all" ? nil : kindFilter
+        let search = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : searchText
         do {
             if offset == 0 {
-                totalCount = try store.attachmentsCount(conversationID: convID, kind: kind)
+                totalCount = try store.attachmentsCount(conversationID: convID, kind: kind, search: search)
             }
-            let page = try store.attachments(conversationID: convID, kind: kind, limit: pageSize, offset: offset)
+            let page = try store.attachments(conversationID: convID, kind: kind, search: search, limit: pageSize, offset: offset)
             if offset == 0 {
                 items = page
             } else {

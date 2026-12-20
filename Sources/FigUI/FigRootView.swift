@@ -29,6 +29,14 @@ public struct FigRootView: View {
         .sheet(isPresented: $showAttachments) {
             AttachmentBrowserView().environmentObject(model)
         }
+        .sheet(isPresented: $model.showImagePreview) {
+            ImagePreviewSheet()
+                .environmentObject(model)
+        }
+        .sheet(isPresented: $model.showOnboarding) {
+            OnboardingView()
+                .environmentObject(model)
+        }
         .alert("提示", isPresented: $model.showAlert) {
             Button("好", role: .cancel) {}
         } message: {
@@ -96,6 +104,7 @@ public struct FigRootView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: .infinity)
+                .disabled(model.isBusy || model.isBackingUp)
                 .onChange(of: model.selectedAccountID) { _, _ in
                     model.accountChanged()
                 }
@@ -142,6 +151,19 @@ public struct FigRootView: View {
                     Label("搜索", systemImage: "magnifyingglass")
                 }
                 .labelStyle(.titleAndIcon)
+                Picker("类型", selection: $model.searchCategory) {
+                    Text("全部").tag("all")
+                    Text("文本").tag("text")
+                    Text("图片").tag("image")
+                    Text("语音").tag("voice")
+                    Text("视频").tag("video")
+                    Text("文件").tag("file")
+                    Text("链接").tag("link")
+                    Text("卡片").tag("card")
+                    Text("系统").tag("system")
+                }
+                .labelsHidden()
+                .frame(width: 70)
             }
         }
         .padding(12)
@@ -262,11 +284,29 @@ public struct FigRootView: View {
     private var sidebarFooter: some View {
         VStack(alignment: .leading, spacing: 6) {
             if model.isBusy {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(model.busyMessage.isEmpty ? "处理中…" : model.busyMessage)
-                        .font(.caption)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let p = model.syncProgress, p.conversationTotal > 0 {
+                        ProgressView(value: Double(max(0, min(p.conversationIndex, p.conversationTotal))), total: Double(p.conversationTotal))
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                    HStack(spacing: 8) {
+                        Text(model.busyMessage.isEmpty ? "处理中…" : model.busyMessage)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        if model.isSyncing {
+                            Button("取消同步") { model.cancelSync() }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                        }
+                    }
+                    if let p = model.syncProgress, p.conversationTotal > 0 {
+                        Text("会话 \(p.conversationIndex)/\(p.conversationTotal) · 消息 \(p.messagesProcessed) · 附件 \(p.attachmentsStored) · 缺失 \(p.attachmentsMissing)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             if model.isBackingUp {
@@ -392,16 +432,25 @@ public struct FigRootView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if model.hasMoreOlder {
-                        HStack {
-                            Spacer()
-                            Button("加载更早消息") {
-                                model.loadOlderMessages()
-                            }
-                            Spacer()
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("加载更早消息…").font(.caption).foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .onAppear { model.loadOlderMessages() }
                     }
-                    ForEach(model.messages, id: \.id) { message in
+                    ForEach(Array(model.messages.enumerated()), id: \.element.id) { index, message in
+                        if index == 0 || !FigFormat.isSameDay(model.messages[index - 1].createTime, message.createTime) {
+                            Text(FigFormat.dayLabel(message.createTime))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
                         MessageBubbleView(message: message, conversation: model.selectedConversation ?? Conversation(id: 0, username: "", kind: "friend"))
                     }
                     Color.clear.frame(height: 1).id("bottom")

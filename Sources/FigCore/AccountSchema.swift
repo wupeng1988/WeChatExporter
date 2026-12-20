@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AccountSchema {
-    public static let currentVersion = 1
+    public static let currentVersion = 2
 
     public static let v1 = """
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -168,6 +168,15 @@ public enum AccountSchema {
     );
     """
 
+    public static let v2 = """
+    CREATE TABLE IF NOT EXISTS attachment_retry (
+      attachment_id   INTEGER PRIMARY KEY,
+      attempts        INTEGER NOT NULL DEFAULT 0,
+      last_attempt_at INTEGER NOT NULL DEFAULT 0,
+      last_error      TEXT NOT NULL DEFAULT ''
+    );
+    """
+
     public static func migrate(_ db: SQLiteDatabase) throws {
         let current = try db.userVersion()
         guard current < currentVersion else { return }
@@ -182,6 +191,17 @@ public enum AccountSchema {
                     "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '1')"
                 )
                 try db.setUserVersion(1)
+            }
+            if current < 2 {
+                try db.executeScript(v2)
+                try db.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at, description) VALUES (2, ?, ?)",
+                    [.integer(Int64(Date().timeIntervalSince1970)), .text("attachment retry tracking")]
+                )
+                try db.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')"
+                )
+                try db.setUserVersion(2)
             }
         }
     }

@@ -97,3 +97,23 @@ private func run(_ exe: String, _ args: [String]) -> (Int32, String) {
     #expect(CRC32.checksum(Data("123456789".utf8)) == 0xCBF43926)
     #expect(CRC32.checksum(Data()) == 0)
 }
+
+@Test func zipVerifierChecksStructure() throws {
+    let dir = try tempDir("fig-zip-verify")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let zipURL = dir.appendingPathComponent("ok.zip")
+    let writer = try ZipWriter(outputURL: zipURL)
+    try writer.addFile(relativePath: "a.txt", data: Data("hello".utf8))
+    try writer.addFile(relativePath: "b/c.txt", data: Data("world".utf8))
+    try writer.finish()
+    #expect(try ZipVerifier.verify(url: zipURL) == 2)
+
+    let badURL = dir.appendingPathComponent("bad.zip")
+    try Data("not a zip".utf8).write(to: badURL)
+    #expect(throws: Error.self) { _ = try ZipVerifier.verify(url: badURL) }
+
+    let truncated = dir.appendingPathComponent("trunc.zip")
+    let full = try Data(contentsOf: zipURL)
+    try full.prefix(full.count - 10).write(to: truncated)
+    #expect(throws: Error.self) { _ = try ZipVerifier.verify(url: truncated) }
+}

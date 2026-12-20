@@ -31,13 +31,62 @@ struct AvatarView: View {
     }
 }
 
+private final class BubbleImageCache {
+    static let shared = NSCache<NSString, NSImage>()
+}
+
+private struct BubbleImageView: View {
+    let url: URL
+    let maxWidth: CGFloat
+    let maxHeight: CGFloat
+    let onTap: () -> Void
+    @State private var image: NSImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: maxWidth, maxHeight: maxHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onTap)
+            } else if failed {
+                Text("[图片无法读取]").foregroundStyle(.secondary).frame(height: 80)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12))
+                    ProgressView().controlSize(.small)
+                }
+                .frame(width: min(160, maxWidth), height: min(maxHeight, 120))
+            }
+        }
+        .task(id: url.path) {
+            let key = url.path as NSString
+            if let cached = BubbleImageCache.shared.object(forKey: key) {
+                image = cached
+                return
+            }
+            let loaded = await Task.detached(priority: .utility) { NSImage(contentsOf: url) }.value
+            if let loaded {
+                BubbleImageCache.shared.setObject(loaded, forKey: key)
+                image = loaded
+            } else {
+                failed = true
+            }
+        }
+    }
+}
+
 struct MessageBubbleView: View {
     @EnvironmentObject private var model: AppModel
     let message: StoredMessage
     let conversation: Conversation
     @StateObject private var audioPlayer = AudioPlayerModel()
-    @State private var imageCache: NSImage?
     @State private var showRaw = false
+    @State private var showVideoPlayer = false
 
     private var payload: [String: Any] { FigFormat.payload(message.payloadJSON) }
 
@@ -76,6 +125,11 @@ struct MessageBubbleView: View {
             if message.direction != "outgoing" { Spacer(minLength: 40) }
         }
         .frame(maxWidth: .infinity, alignment: message.direction == "outgoing" ? .trailing : (message.direction == "system" ? .center : .leading))
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(model.highlightedMessageID == message.id ? Color.yellow.opacity(0.22) : Color.clear)
+        )
         .id(message.id)
     }
 
@@ -142,25 +196,21 @@ struct MessageBubbleView: View {
 
     @ViewBuilder private var imageView: some View {
         if let att = message.attachments.first(where: { $0.kind == "image" }), (att.status == "present" || att.status == "thumb"), let url = mediaURL(att) {
-            if let image = imageCache ?? NSImage(contentsOf: url) {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 280, maxHeight: 300)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .onTapGesture { model.openFile(url) }
-                    .onAppear { if imageCache == nil { imageCache = image } }
-            } else {
-                Text("[图片无法读取]").foregroundStyle(.secondary)
+            BubbleImageView(url: url, maxWidth: 280, maxHeight: 300) {
+                model.showImagePreview(url: url, title: "图片预览")
             }
+        } else if let att = message.attachments.first(where: { $0.kind == "image" }), att.status == "error" {
+            Text("[图片解码失败]").foregroundStyle(.secondary)
         } else {
-            Text("[图片不可用]").foregroundStyle(.secondary)
+            Text("[图片不可用（微信本地未下载）]").foregroundStyle(.secondary)
         }
     }
 
     @ViewBuilder private var stickerView: some View {
-        if let att = message.attachments.first(where: { $0.kind == "sticker" }), (att.status == "present" || att.status == "thumb"), let url = mediaURL(att), let image = NSImage(contentsOf: url) {
-            Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 140, maxHeight: 140)
+        if let att = message.attachments.first(where: { $0.kind == "sticker" }), (att.status == "present" || att.status == "thumb"), let url = mediaURL(att) {
+            BubbleImageView(url: url, maxWidth: 140, maxHeight: 140) {
+                model.showImagePreview(url: url, title: "表情预览")
+            }
         } else {
             Text("[动画表情不可用]").foregroundStyle(.secondary)
         }
@@ -196,12 +246,33 @@ struct MessageBubbleView: View {
     @ViewBuilder private var videoView: some View {
         if let att = message.attachments.first(where: { $0.kind == "video" }), att.status == "present", let url = mediaURL(att) {
             VStack(alignment: .leading, spacing: 4) {
-                VideoPlayer(player: AVPlayer(url: url))
-                    .frame(width: 300, height: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                Button("用默认播放器打开") { model.openFile(url) }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                if showVideoPlayer {
+                    VideoPlayer(player: AVPlayer(url: url))
+                        .frame(width: 300, height: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    Button {
+                        showVideoPlayer = true
+                    } label: {
+                        ZStack {
+                            if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb), let image = NSImage(contentsOf: thumbURL) {
+                                Image(nsImage: image).resizable().scaledToFill().frame(width: 300, height: 180).clipped()
+                            } else {
+                                RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.15)).frame(width: 300, height: 180)
+                            }
+                            Image(systemName: "play.circle.fill").font(.system(size: 46)).foregroundStyle(.white.opacity(0.9))
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击播放视频")
+                }
+                HStack(spacing: 10) {
+                    if let ms = att.durationMs, ms > 0 { Text("时长约 \(max(1, ms))s").font(.caption2).foregroundStyle(.secondary) }
+                    Button("用默认播放器打开") { model.openFile(url) }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
             }
         } else {
             Text("[视频不可用]").foregroundStyle(.secondary)

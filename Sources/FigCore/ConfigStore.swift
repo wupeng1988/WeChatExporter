@@ -198,6 +198,8 @@ public enum SettingsKey {
     public static let voiceTranscriptionEnabled = "voice_transcription_enabled"
     public static let imageOCREnabled = "image_ocr_enabled"
     public static let lastSelectedAccount = "last_selected_account"
+    public static let onboardingCompleted = "onboarding_completed"
+    public static let attachmentShowThumbnails = "attachment_show_thumbnails"
 }
 
 // MARK: - 云盘备份记录与删除队列

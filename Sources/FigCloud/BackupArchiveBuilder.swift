@@ -134,6 +134,10 @@ public final class BackupArchiveBuilder {
                 }
             }
             try writer.finish()
+            let verifiedEntries = try ZipVerifier.verify(url: zipURL)
+            guard verifiedEntries == writer.entries.count else {
+                throw FigError.cloud("压缩包校验失败：条目数不一致（\(verifiedEntries) != \(writer.entries.count)）")
+            }
         } catch {
             writer.abort()
             throw error

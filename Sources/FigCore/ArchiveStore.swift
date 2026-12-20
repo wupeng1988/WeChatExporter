@@ -512,7 +512,14 @@ public final class ArchiveStore {
         public let createTime: Int64
     }
 
-    public func search(query: String, conversationID: Int64? = nil, limit: Int = 100) throws -> [SearchHit] {
+    public func search(
+        query: String,
+        conversationID: Int64? = nil,
+        category: String? = nil,
+        since: Int64? = nil,
+        until: Int64? = nil,
+        limit: Int = 100
+    ) throws -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         var messageIDs: [Int64] = []
@@ -521,13 +528,29 @@ public final class ArchiveStore {
             let escaped = trimmed.replacingOccurrences(of: "\"", with: "\"\"")
             let match = "\"\(escaped)\""
             do {
-                var sql = "SELECT message_id FROM message_fts WHERE message_fts MATCH ?"
+                var sql = """
+                    SELECT f.message_id FROM message_fts f
+                    JOIN message m ON m.id = f.message_id
+                    WHERE message_fts MATCH ?
+                    """
                 var params: [SQLiteValue] = [.text(match)]
                 if let conversationID {
-                    sql += " AND conversation_id = ?"
+                    sql += " AND f.conversation_id = ?"
                     params.append(.integer(conversationID))
                 }
-                sql += " LIMIT ?"
+                if let category, !category.isEmpty, category != "all" {
+                    sql += " AND m.category = ?"
+                    params.append(.text(category))
+                }
+                if let since {
+                    sql += " AND m.create_time >= ?"
+                    params.append(.integer(since))
+                }
+                if let until {
+                    sql += " AND m.create_time <= ?"
+                    params.append(.integer(until))
+                }
+                sql += " ORDER BY m.create_time DESC, m.id DESC LIMIT ?"
                 params.append(.integer(Int64(limit)))
                 messageIDs = try db.query(sql, params).map { $0.int64(0) }
             } catch {
@@ -547,6 +570,18 @@ public final class ArchiveStore {
             if let conversationID {
                 sql += " AND m.conversation_id = ?"
                 params.append(.integer(conversationID))
+            }
+            if let category, !category.isEmpty, category != "all" {
+                sql += " AND m.category = ?"
+                params.append(.text(category))
+            }
+            if let since {
+                sql += " AND m.create_time >= ?"
+                params.append(.integer(since))
+            }
+            if let until {
+                sql += " AND m.create_time <= ?"
+                params.append(.integer(until))
             }
             sql += " ORDER BY m.create_time DESC, m.id DESC LIMIT ?"
             params.append(.integer(Int64(limit)))
@@ -736,7 +771,7 @@ extension ArchiveStore {
         )
     }
 
-    public func attachments(conversationID: Int64? = nil, kind: String? = nil, limit: Int = 500, offset: Int = 0) throws -> [AttachmentWithContext] {
+    public func attachments(conversationID: Int64? = nil, kind: String? = nil, search: String? = nil, limit: Int = 500, offset: Int = 0) throws -> [AttachmentWithContext] {
         var sql = """
             SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
                    a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
@@ -756,6 +791,14 @@ extension ArchiveStore {
         if let kind, !kind.isEmpty {
             sql += " AND a.kind = ?"
             params.append(.text(kind))
+        }
+        if let search = search?.trimmingCharacters(in: .whitespacesAndNewlines), !search.isEmpty {
+            let pattern = "%" + search
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_") + "%"
+            sql += " AND (a.original_name LIKE ? ESCAPE '\\' OR a.transcription LIKE ? ESCAPE '\\' OR a.ocr_text LIKE ? ESCAPE '\\' OR c.display_name LIKE ? ESCAPE '\\')"
+            for _ in 0..<4 { params.append(.text(pattern)) }
         }
         sql += " ORDER BY m.create_time DESC, a.id ASC LIMIT ? OFFSET ?"
         params.append(.integer(Int64(limit)))
@@ -789,11 +832,12 @@ extension ArchiveStore {
         }
     }
 
-    public func attachmentsCount(conversationID: Int64? = nil, kind: String? = nil) throws -> Int {
+    public func attachmentsCount(conversationID: Int64? = nil, kind: String? = nil, search: String? = nil) throws -> Int {
         var sql = """
             SELECT COUNT(*)
             FROM attachment a
             JOIN message m ON m.id = a.message_id
+            JOIN conversation c ON c.id = m.conversation_id
             WHERE 1 = 1
             """
         var params: [SQLiteValue] = []
@@ -804,6 +848,14 @@ extension ArchiveStore {
         if let kind, !kind.isEmpty {
             sql += " AND a.kind = ?"
             params.append(.text(kind))
+        }
+        if let search = search?.trimmingCharacters(in: .whitespacesAndNewlines), !search.isEmpty {
+            let pattern = "%" + search
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_") + "%"
+            sql += " AND (a.original_name LIKE ? ESCAPE '\\' OR a.transcription LIKE ? ESCAPE '\\' OR a.ocr_text LIKE ? ESCAPE '\\' OR c.display_name LIKE ? ESCAPE '\\')"
+            for _ in 0..<4 { params.append(.text(pattern)) }
         }
         return Int(try db.queryOne(sql, params)?.int64(0) ?? 0)
     }
@@ -1060,5 +1112,83 @@ extension ArchiveStore {
                 .integer(Int64(Date().timeIntervalSince1970)), .integer(attachmentID),
             ]
         )
+    }
+}
+
+
+extension ArchiveStore {
+    /// 已多次失败且在退避窗口内的附件 ID（避免每次同步都重复尝试明显无法获取的附件）。
+    public func backoffAttachmentIDs(backoffSeconds: Int64 = 3600, minAttempts: Int = 3) throws -> Set<Int64> {
+        let cutoff = Int64(Date().timeIntervalSince1970) - backoffSeconds
+        let rows = try db.query(
+            "SELECT attachment_id FROM attachment_retry WHERE attempts >= ? AND last_attempt_at > ?",
+            [.integer(Int64(minAttempts)), .integer(cutoff)]
+        )
+        return Set(rows.map { $0.int64(0) })
+    }
+
+    public func recordAttachmentRetryFailure(attachmentID: Int64, error: String = "") throws {
+        try db.execute(
+            """
+            INSERT INTO attachment_retry(attachment_id, attempts, last_attempt_at, last_error)
+            VALUES (?, 1, ?, ?)
+            ON CONFLICT(attachment_id) DO UPDATE SET
+              attempts = attempts + 1,
+              last_attempt_at = excluded.last_attempt_at,
+              last_error = excluded.last_error
+            """,
+            [.integer(attachmentID), .integer(Int64(Date().timeIntervalSince1970)), .text(error)]
+        )
+    }
+
+    public func clearAttachmentRetry(attachmentID: Int64) throws {
+        try db.execute("DELETE FROM attachment_retry WHERE attachment_id = ?", [.integer(attachmentID)])
+    }
+}
+
+extension ArchiveStore {
+    /// 删除 media 目录中未被任何附件引用的文件（例如历史损坏重解码/缩略图升级后遗留的旧文件）。
+    public func cleanupOrphanMedia() throws -> (removedFiles: Int, removedBytes: Int64) {
+        let rows = try db.query("SELECT stored_rel_path FROM attachment WHERE stored_rel_path IS NOT NULL AND stored_rel_path <> ''")
+        var referenced = Set<String>()
+        for row in rows {
+            referenced.insert(media.url(for: row.stringValue(0)).standardizedFileURL.path)
+        }
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: media.mediaDirectory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
+            return (0, 0)
+        }
+        var removedFiles = 0
+        var removedBytes: Int64 = 0
+        var candidates: [URL] = []
+        for case let url as URL in enumerator {
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            if url.path.contains("/.incoming/") { candidates.append(url); continue }
+            if !referenced.contains(url.standardizedFileURL.path) {
+                candidates.append(url)
+            }
+        }
+        for url in candidates {
+            let size = Int64(((try? fm.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0)
+            if (try? fm.removeItem(at: url)) != nil {
+                removedFiles += 1
+                removedBytes += size
+            }
+        }
+        // 清理空目录
+        if let dirs = fm.enumerator(at: media.mediaDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            var dirList: [URL] = []
+            for case let url as URL in dirs {
+                if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    dirList.append(url)
+                }
+            }
+            for dir in dirList.sorted(by: { $0.path.count > $1.path.count }) {
+                if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+        }
+        return (removedFiles, removedBytes)
     }
 }

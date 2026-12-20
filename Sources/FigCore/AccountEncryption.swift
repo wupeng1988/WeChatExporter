@@ -66,3 +66,19 @@ public enum AccountEncryption {
         }
     }
 }
+
+extension AccountEncryption {
+    /// 修改已有加密数据库的密码（SQLCipher PRAGMA rekey）。
+    public static func rekeyDatabase(at databaseURL: URL, oldPassword: String, newPassword: String) throws {
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else { throw FigError.notFound("数据库不存在") }
+        guard isEncrypted(databaseURL: databaseURL) else { throw FigError.crypto("数据库尚未加密") }
+        let db = try SQLiteDatabase(path: databaseURL, readOnly: false, create: true, password: oldPassword)
+        let escaped = newPassword.replacingOccurrences(of: "'", with: "''")
+        try db.execute("PRAGMA rekey = '\(escaped)'")
+        db.close()
+        // 验证新密码可打开
+        let verify = try SQLiteDatabase(path: databaseURL, readOnly: false, create: true, password: newPassword)
+        _ = try verify.queryOne("SELECT count(*) FROM sqlite_master")
+        verify.close()
+    }
+}

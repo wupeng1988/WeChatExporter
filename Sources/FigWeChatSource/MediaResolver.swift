@@ -84,6 +84,10 @@ public final class MediaResolver {
             return
         }
         let expectedLength = expectedImageLength(attachment)
+        let existingThumbValid: Bool = {
+            guard attachment.status == "thumb", let rel = attachment.storedRelPath else { return false }
+            return Self.sniffImageMime(url: media.url(for: rel)) != nil
+        }()
         if let source = findImageFile(md5: md5, expectedLength: expectedLength, createTime: message.createTime, conversationUsername: message.conversationUsername) {
             var candidate = attachment
             candidate.sourceRelPath = relativeToAccount(source)
@@ -92,6 +96,10 @@ public final class MediaResolver {
                 attachment = candidate
                 return
             }
+        }
+        // 已有有效缩略图时，本轮找不到完整图就保持原缩略图，避免每次同步重复解码缩略图
+        if existingThumbValid {
+            return
         }
         // 完整图片不可用/解码失败时，尝试使用微信本地缩略图（*_t.dat）
         let thumbLength = expectedImageThumbLength(attachment)
