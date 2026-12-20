@@ -968,3 +968,51 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     #expect(thumb.status == "present")
     #expect(try Data(contentsOf: store.media.url(for: try #require(thumb.storedRelPath))) == thumbData)
 }
+
+@Test func syncVoiceFallbackLooksUpVoiceInfoWhenServerIDMismatch() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 5000, sortTS: 5000)
+    // VoiceInfo 中真实 svr_id=123456，local_id/create_time 与消息一致
+    let mediaDB = try SQLiteDatabase(path: fixture.dbRoot.appendingPathComponent("message/media_0.db"))
+    try mediaDB.executeScript("CREATE TABLE VoiceInfo(chat_name_id INTEGER, create_time INTEGER, local_id INTEGER, svr_id INTEGER, voice_data BLOB, data_index TEXT DEFAULT '0');")
+    try mediaDB.execute("INSERT INTO VoiceInfo(chat_name_id, create_time, local_id, svr_id, voice_data) VALUES (1, 5000, 7, 123456, ?)", [.blob(Data("SILK".utf8))])
+    mediaDB.close()
+    let voiceXML = #"<msg><voicemsg voicelength="1500" length="100"/></msg>"#
+    try fixture.insertMessage(username: friend, localID: 7, serverID: 999, rawType: 34, sortSeq: 5000, createTime: 5000, content: voiceXML)
+
+    // fake wx-cli：仅当 svr_id 参数为 123456 时成功写出音频
+    let script = fixture.root.appendingPathComponent("fake-voice-wxcli.sh")
+    let body = """
+    #!/bin/sh
+    svr=""; out=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o) shift; out="$1" ;;
+        --media-dir) shift ;;
+        *) svr="$1" ;;
+      esac
+      shift
+    done
+    [ "$svr" = "123456" ] || exit 1
+    printf 'ID3FAKEAUDIO' > "$out"
+    exit 0
+    """
+    try body.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let fakeCli = WxCliTool(executable: script)!
+
+    let report = try fixture.sync(wxCli: fakeCli)
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(att.kind == "voice")
+    #expect(att.sourceRelPath == "voice:123456")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath))) == Data("ID3FAKEAUDIO".utf8))
+}

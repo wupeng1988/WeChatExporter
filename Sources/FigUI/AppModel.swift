@@ -458,7 +458,9 @@ public final class AppModel: ObservableObject {
         let encryptionEnabled = config.bool(for: SettingsKey.dataProtectionEnabled, default: false)
         let fileExists = FileManager.default.fileExists(atPath: dbURL.path)
         let isEncrypted = fileExists && AccountEncryption.isEncrypted(databaseURL: dbURL)
-        let requiresPassword = isEncrypted || (encryptionEnabled && !fileExists)
+        // 开启密码保护时，即使已有数据库是明文，也需要先输入密码以便加密封装；
+        // 未开启保护但文件是密文（例如其他账号遗留/关闭保护失败）时仍要求解锁。
+        let requiresPassword = isEncrypted || encryptionEnabled
 
         guard !requiresPassword else {
             if let pwd = sessionPasswords[selectedAccountID], !pwd.isEmpty {

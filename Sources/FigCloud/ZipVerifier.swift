@@ -22,20 +22,47 @@ public enum ZipVerifier {
             let b = tail.startIndex + offset
             return UInt32(tail[b]) | (UInt32(tail[b + 1]) << 8) | (UInt32(tail[b + 2]) << 16) | (UInt32(tail[b + 3]) << 24)
         }
-        let entries = Int(u16(r + 10))
-        let centralSize = u32(r + 12)
-        let centralOffset = u32(r + 16)
-        let centralStart = UInt64(centralOffset)
-        guard centralStart + UInt64(centralSize) <= fileSize else {
+        var entries = Int(u16(r + 10))
+        var centralSize = UInt64(u32(r + 12))
+        var centralStart = UInt64(u32(r + 16))
+        let eocdFileOffset = fileSize - tailSize + UInt64(r)
+        // ZIP64：当标准 EOCD 计数/偏移为哨兵值时读取 ZIP64 EOCD 记录
+        if entries == 0xFFFF || centralSize == 0xFFFF_FFFF || centralStart == 0xFFFF_FFFF {
+            let locatorOffset = eocdFileOffset >= 20 ? eocdFileOffset - 20 : 0
+            if eocdFileOffset >= 20 {
+                try handle.seek(toOffset: locatorOffset)
+                let loc = try handle.read(upToCount: 20) ?? Data()
+                let b = [UInt8](loc)
+                if b.count == 20, b[0] == 0x50, b[1] == 0x4B, b[2] == 0x06, b[3] == 0x07 {
+                    let zip64Offset = readUInt64(b, 8)
+                    try handle.seek(toOffset: zip64Offset)
+                    let rec = try handle.read(upToCount: 56) ?? Data()
+                    let rb = [UInt8](rec)
+                    guard rb.count >= 56, rb[0] == 0x50, rb[1] == 0x4B, rb[2] == 0x06, rb[3] == 0x06 else {
+                        throw FigError.cloud("ZIP64 EOCD 记录损坏")
+                    }
+                    entries = Int(readUInt64(rb, 32))
+                    centralSize = readUInt64(rb, 40)
+                    centralStart = readUInt64(rb, 48)
+                }
+            }
+        }
+        guard centralStart + centralSize <= fileSize else {
             throw FigError.cloud("ZIP 中央目录越界")
         }
-        if entries > 0, centralOffset != 0xFFFF_FFFF, centralSize != 0xFFFF_FFFF {
+        if entries > 0, centralSize != 0xFFFF_FFFF {
             try handle.seek(toOffset: centralStart)
             let sig = try handle.read(upToCount: 4) ?? Data()
             let expected: [UInt8] = [0x50, 0x4B, 0x01, 0x02]
             guard Array(sig) == expected else { throw FigError.cloud("ZIP 中央目录签名损坏") }
         }
         return entries
+    }
+
+    private static func readUInt64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<8 { value |= UInt64(bytes[offset + i]) << (8 * UInt64(i)) }
+        return value
     }
 
     private static func findEOCD(in data: Data) -> Int? {

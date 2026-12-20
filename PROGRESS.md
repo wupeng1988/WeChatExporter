@@ -20,3 +20,4 @@
 - 2026-12-20（迭代 11）：内置 ffmpeg 替换为 macOS arm64 静态构建（eugeneware/ffmpeg-static b6.1.1 ffmpeg-darwin-arm64，43MB），不再依赖 Rosetta；已用最小环境验证 wx-cli + 内置 arm64 ffmpeg 正确解码 HEVC 图片。
 - 2026-12-20（迭代 12）：HTML 导出改为按消息条数分页（默认每页 100 条，可配置；保留可选字节上限作为安全阈值），大图嵌入前自动缩放/压缩（最长边 1600px，JPEG/PNG 取较小者）；HTML 样式与交互升级：微信风格气泡/头像/日期分隔、顶部粘性导航与页搜索、会话/页面索引搜索、增强 lightbox（上一张/下一张/缩放/键盘）、复制消息文本、回到顶部、暗色模式、响应式与打印样式。59 项测试通过。
 - 2026-12-20（迭代 13）：修复视频消息缺失：MediaResolver 支持按视频 XML length 匹配 msg/video 下的 .mp4 文件（文件名与消息 md5 不一致时），并关联同名 .jpg 缩略图；ParserVersion 升至 3 使旧消息自动重解析；新增视频 fallback 单测与 EVA 视频真实数据测试。
+- 2026-12-20（迭代 14）：附件解析全面放宽：图片按 length/tplength/hdlength 多目标+±128B 容差匹配、支持 _h.dat 与纯图片 .dat；视频按 length/rawlength 多目标、跨 msg 目录 mp4 候选、±128B 容差及按 cdnthumblength 回退缩略图；语音支持任意 media_*.db 并按 local_id/create_time 查 VoiceInfo 回退 svr_id；文件匹配支持重名后缀/前缀/大小兜底（同扩展名）；ZIP64 校验；修复开启密码保护后明文旧库未要求加密码的问题；清理解析重试孤儿记录；新增语音回退测试（62 项测试通过）。

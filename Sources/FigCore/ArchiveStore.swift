@@ -340,6 +340,12 @@ public final class ArchiveStore {
                 preserved[key] = (row.stringValue(2), row.stringValue(3))
             }
         }
+        // 清理旧附件及其重试状态（避免 attachment_retry 孤儿记录）
+        if let ids = try? db.query("SELECT id FROM attachment WHERE message_id = ?", [.integer(messageID)]) {
+            for row in ids {
+                try? db.execute("DELETE FROM attachment_retry WHERE attachment_id = ?", [.integer(row.int64(0))])
+            }
+        }
         try db.execute("DELETE FROM attachment WHERE message_id = ?", [.integer(messageID)])
         for var item in attachments {
             if let sha = item.sha256, let old = preserved["\(sha)|\(item.kind)"] {
